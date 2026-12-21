@@ -1,12 +1,22 @@
-# Sample testbench for a Tiny Tapeout project
+# smolgpu pin tests
 
-This is a sample testbench for a Tiny Tapeout project. It uses [cocotb](https://docs.cocotb.org/en/stable/) to drive the DUT and check the outputs.
-See below to get started or for more information, check the [website](https://tinytapeout.com/hdl/testing/).
+`test.py` checks the raster and host link. `test_display_bus.py` checks the
+[spec V3](../docs/spec.md#verification-plan) display bus models and handoff.
 
-## Setting up
+`tb.v` resolves the actual ASIC enables, controller, stray programmer and three
+memory drivers onto `uio_in`. Leave undriven DQ at Z. `display_bus.py` decodes
+rising SCK edges and launches data on falls. Call `await bus.tick()` once per
+pixel with the controller released to observe the ASIC. The returned `pre_dq`
+is from before the pixel edge; `dq`, VGA, outputs and enables are settled after
+it. Set the expected source and physical front independently. Compare decoded
+frames and retired writes against separate golden images, not `device.image`:
+that image can already contain the payload before CE# release.
 
-1. Edit [Makefile](Makefile) and modify `PROJECT_SOURCES` to point to your Verilog files.
-2. Edit [tb.v](tb.v) and replace `tt_um_example` with your module name.
+The controller generates the test transactions while the ASIC is deselected.
+QE is a fixture setting, not flash programming. The delay sweeps replay enable
+transitions, not analog waveforms. Missing returns are unconstrained, not
+internal misses. These checks do not establish actual power-up, electrical
+margins, vendor guarantees or ASIC scanout.
 
 ## How to run
 

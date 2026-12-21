@@ -18,10 +18,33 @@ module tb ();
   reg rst_n;
   reg ena;
   reg [7:0] ui_in;
-  reg [7:0] uio_in;
+  tri [7:0] uio_in;
   wire [7:0] uo_out;
   wire [7:0] uio_out;
   wire [7:0] uio_oe;
+
+  // Display Pmod (spec V3). Do not gate the ASIC pins with ena here: the
+  // harness must see a failure to release. Only controls have passive bias.
+  pullup (uio_in[7]), (uio_in[6]), (uio_in[0]);
+  pulldown (uio_in[3]);
+  reg [7:0] mcu_out = 0, mcu_oe = 0;
+  reg [7:0] aux_out = 0, aux_oe = 0;  // stray programmer/second MCU
+  genvar i;
+  for (i = 0; i < 8; i = i + 1) begin : drivers
+    assign uio_in[i] = uio_oe[i] ? uio_out[i] : 1'bz;
+    assign uio_in[i] = mcu_oe[i] ? mcu_out[i] : 1'bz;
+    assign uio_in[i] = aux_oe[i] ? aux_out[i] : 1'bz;
+  end
+
+  reg [3:0] flash_data = 0, ram_a_data = 0, ram_b_data = 0;
+  reg flash_oe = 0, ram_a_oe = 0, ram_b_oe = 0;
+  assign {uio_in[5:4], uio_in[2:1]} = flash_oe ? flash_data : 4'bz;
+  assign {uio_in[5:4], uio_in[2:1]} = ram_a_oe ? ram_a_data : 4'bz;
+  assign {uio_in[5:4], uio_in[2:1]} = ram_b_oe ? ram_b_data : 4'bz;
+  wire [7:0] controls = uio_in & 8'hC9;
+  wire [3:0] dq = {uio_in[5:4], uio_in[2:1]};
+  reg [3:0] pre_dq;
+  always @(posedge clk) pre_dq <= dq;
 
   // Python supplies independently drawn 20x15 cell pictures. Check the pins
   // here at each falling edge to avoid 100M+ Python callbacks per sweep.

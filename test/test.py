@@ -69,7 +69,6 @@ async def test_reset_refresh(dut):
     """V1: a complete reset picture, raster wrap and clock-independent release."""
     clock = Clock(dut.clk, 2 * HALF_PERIOD_PS, unit="ps")
     dut.ui_in.value = 0x2A  # Even a nonzero first CPU level must not tear the 00.
-    dut.uio_in.value = 0
     await reset(dut, clock)
 
     clocks = active = hs_low = vs_low = 0
@@ -163,7 +162,6 @@ async def start_hex(dut, initial):
 async def reset_hex(dut, initial, clock=None):
     dut.check_hex.value = 0
     dut.ui_in.value = initial
-    dut.uio_in.value = 0
     await reset(dut, clock)
     await Timer(1, unit="ns")  # Past the falling-edge monitor, before pixel 0.
     dut.check_hex.value = 1
@@ -380,7 +378,6 @@ if not GATES:
         dut.ena.value = 1
         dut.rst_n.value = 0
         dut.ui_in.value = 0
-        dut.uio_in.value = 0
         clock = Clock(dut.clk, PERIOD_PS, unit="ps")
         clock.start(start_high=False)
         for first in (0, 0x25, 0):
