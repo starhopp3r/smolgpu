@@ -18,6 +18,87 @@ transitions, not analog waveforms. Missing returns are unconstrained, not
 internal misses. These checks do not establish actual power-up, electrical
 margins, vendor guarantees or ASIC scanout.
 
+## Offline RGBI tools (V8, issue #5)
+
+Use Python 3.9+ and FFmpeg with `scale=...:reset_sar=1` on `PATH` for media.
+The fixtures in `rgbi.py` need only the Python standard library. These tests
+are separate from `make` and do not establish RTL or gate-level results.
+
+From `test/`, run `python3 -m unittest -v test_rgbi`. Recorded with Python
+3.15.3, FFmpeg 8.1.2 and `random.Random(0x52474249)` for the random page,
+RGBI frame and RGB24 samples. The media tests use temporary files only.
+
+```text
+test_flash_manifest (test_rgbi.Offline.test_flash_manifest) ... ok
+test_media_frames (test_rgbi.Offline.test_media_frames) ... ok
+test_patch_encoding (test_rgbi.Offline.test_patch_encoding) ... ok
+test_quantization (test_rgbi.Offline.test_quantization) ... ok
+test_rgbi_roundtrip (test_rgbi.Offline.test_rgbi_roundtrip) ... ok
+test_timestamp_rounding (test_rgbi.Offline.test_timestamp_rounding) ... ok
+
+Ran 6 tests in 0.937s
+
+OK
+```
+
+### Build a flash image
+
+Save a manifest beside the source files. For independent 256-slot banks:
+
+```json
+{
+  "banks": {
+    "0": {"source": "movie.mp4"},
+    "2": {"source": "frames/%04d.png", "framerate": 30, "start_number": 1001,
+          "fill": "hold", "dither": "ordered"}
+  }
+}
+```
+
+Or use `{"span": {"source": "movie.mp4"}}` for all 1,024 slots. For a
+contiguous numbered sequence, give its input `framerate` and optionally
+`start_number` (otherwise FFmpeg searches indices 0–4 for the first file).
+For video, omit both to use stream timestamps. FFmpeg rebases timestamps
+to zero, rounds to the nearest 15 fps slot, fits the display aspect into
+160×120 square pixels and pads with black.
+Quantization minimizes squared RGB error against RGB222 × 85, preferring
+the lowest code. `dither` defaults to `none`; `ordered` adds the same
+4×4 Bayer offset (`4*rank - 30`) to all channels, clamped to 0…255, in
+logical pixel coordinates on every frame.
+
+```sh
+python3 pack_media.py /path/to/clips.json /tmp/smolgpu-preview
+```
+
+Use a **new directory outside Git**. `flash.bin` is headerless, 16 MiB
+starting at offset zero. Clips repeat modulo their converted length unless
+`fill` is `hold` (extend the final frame). Omitted banks are black; an
+oversized clip is rejected, not truncated. `report.json` gives image and
+range SHA-256 checksums, byte offsets and lengths, converted frame counts
+and durations before and after filling. Each `slot-*.ppm` previews the
+first slot of a range, decoded from packed bytes.
+
+### Reuse in pin tests and host fixtures
+
+```python
+import rgbi
+
+frame = rgbi.pattern(257)  # 19,200 row-major codes; x=1..3 on row 0 mark the slot
+slot = rgbi.pack_slot(frame)  # e.g. bus.flash.image.update(enumerate(slot, 257*16384))
+assert rgbi.decode_slot(slot) == frame
+page = rgbi.pack_ram(frame, bytes([0xa5]) * rgbi.PAGE_BYTES)  # copy; preserve padding
+payload = rgbi.ram_payload(page)  # 9,600 untagged bytes for a full fill
+ppm = rgbi.preview(rgbi.decode_ram(page))
+tokens = rgbi.encode_patch([(45, 19, b'\xf0')])  # 92 C2 DD E1 F3 AF B0 91
+```
+
+`pack_media.media_frames(path)` also yields frames for either packer. Keep
+an independent page per physical RAM. PATCH takes `(row, byte column,
+packed bytes)` runs, not x coordinates: supply **both** partner colors from
+the intended back image. Tokens include PATCH and PRESENT, not pacing or
+priming. Apply the [host holds](../docs/spec.md#host-and-commit-timing)
+and use PATCH only after priming B then A. See [ADR 0002](../docs/adr/0002-split-pairs.md).
+
 ## How to run
 
 To run the RTL simulation:
