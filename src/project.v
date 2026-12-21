@@ -32,16 +32,58 @@ module tt_um_starhopp3r_smolgpu (
     .qualified_event(qualified_event), .event_byte(event_byte)
   );
 
-  // A simultaneous event updates the request, not this commit's snapshot.
+  // Only the link's first real level and subsequent changes advance the key.
+  // Both terminal profiles survive stalls and host-only resets.
+  localparam [2:0] WAIT_00 = 3'd0, WAIT_25 = 3'd1, WAIT_5A = 3'd2,
+                   WAIT_3C = 3'd3, RAW_LOCKED = 3'd4, EXTENDED = 3'd5;
+  reg [2:0] profile;
+  always @(posedge clk) begin
+    if (!rst_n) profile <= WAIT_00;
+    else if (qualified_event) begin
+      case (profile)
+        WAIT_00: profile <= event_byte == 8'h00 ? WAIT_25 : RAW_LOCKED;
+        WAIT_25: profile <= event_byte == 8'h25 ? WAIT_5A : RAW_LOCKED;
+        WAIT_5A: profile <= event_byte == 8'h5A ? WAIT_3C : RAW_LOCKED;
+        WAIT_3C: profile <= event_byte == 8'h3C ? EXTENDED : RAW_LOCKED;
+        EXTENDED: profile <= EXTENDED;
+        default: profile <= RAW_LOCKED;
+      endcase
+    end
+  end
+
+  // Until uploads and swaps exist, both pages are always invalid. The only
+  // graphics state encodes front A / back B; EXIT discards that assignment.
+  localparam HEX = 1'b0, EMPTY_FRONT_A = 1'b1;
+  localparam [1:0] FREE = 2'd0, BEGIN_REQ = 2'd1, EXIT_REQ = 2'd2;
   wire commit = x == 10'd0 && y == 10'd480;
+  reg source;
+  reg [1:0] pending;
   reg [7:0] requested_hex, visible_hex;
   always @(posedge clk) begin
     if (!rst_n) begin
+      source        <= HEX;
+      pending       <= FREE;
       requested_hex <= 8'h00;
       visible_hex   <= 8'h00;
     end else begin
-      if (qualified_event) requested_hex <= event_byte;
+      // Snapshot prior requests only. The link still consumes every change
+      // while a boundary is pending, including on the commit edge itself.
       if (commit) visible_hex <= requested_hex;
+      if (pending != FREE) begin
+        if (commit) begin
+          source <= pending == BEGIN_REQ ? EMPTY_FRONT_A : HEX;
+          pending <= FREE;
+        end
+      end else if (qualified_event) begin
+        if (profile == EXTENDED && event_byte == 8'h90)
+          pending <= BEGIN_REQ;
+        else if (source == HEX)
+          requested_hex <= event_byte;
+        else if (event_byte == 8'h00) begin
+          pending <= EXIT_REQ;
+          requested_hex <= 8'h00;
+        end
+      end
     end
   end
 
@@ -82,7 +124,7 @@ module tt_um_starhopp3r_smolgpu (
                          (row == 5'd11 && seg[3]));
   wire upper = row >= 5'd4 && row <= 5'd6 && ((left_side && seg[5]) || (right_side && seg[1]));
   wire lower = row >= 5'd8 && row <= 5'd10 && ((left_side && seg[4]) || (right_side && seg[2]));
-  wire cyan = active && (bars || upper || lower);
+  wire cyan = active && source == HEX && (bars || upper || lower);
   wire [2:0] bgr = {cyan, cyan, 1'b0};
 
   always @(posedge clk) begin
@@ -102,7 +144,7 @@ module tt_um_starhopp3r_smolgpu (
     end
   end
 
-  // No memory traffic in hex. Deselect must release even with clk stopped.
+  // Hex and an invalid front need no reads. Release even with clk stopped.
   assign uo_out  = ena ? vga : VGA_BLACK;
   assign uio_out = 8'hC1;                 // CS#/CE# high, SCK low
   assign uio_oe  = ena ? 8'hC9 : 8'h00;   // DQ released
