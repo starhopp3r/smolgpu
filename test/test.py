@@ -53,11 +53,12 @@ async def sample(dut):
     return int(dut.uo_out.value)
 
 
-async def reset(dut, clock):
+async def reset(dut, clock=None):
     dut.rst_n.value = 0
     dut.ena.value = 1
-    clock.start(start_high=False)
-    for _ in range(2):
+    if clock is not None:
+        clock.start(start_high=False)
+    for _ in range(3):  # Two complete cycles even when the clock is running.
         assert await sample(dut) == 0x88
     await FallingEdge(dut.clk)
     dut.rst_n.value = 1
@@ -156,6 +157,10 @@ def draw_hex(value):
 
 async def start_hex(dut, initial):
     clock = Clock(dut.clk, PERIOD_PS, unit="ps", impl="gpi")
+    await reset_hex(dut, initial, clock)
+
+
+async def reset_hex(dut, initial, clock=None):
     dut.check_hex.value = 0
     dut.ui_in.value = initial
     dut.uio_in.value = 0
@@ -170,7 +175,8 @@ def change(edge, level, lead_ps=10_000):
 
 
 async def check_picture(dut, visible, *changes):
-    dut.picture.value = draw_hex(visible)
+    """None is an invalid front: no lit cells, still check sync and idle bus."""
+    dut.picture.value = 0 if visible is None else draw_hex(visible)
     start = int(dut.hex_clocks.value)
     elapsed = 0
     for when, level in changes:
@@ -182,8 +188,9 @@ async def check_picture(dut, visible, *changes):
     error = int(dut.first_error.value)
     if error:
         y, x = divmod(error - 1 - start, 800)
+        picture = "invalid front" if visible is None else f"hex {visible:02X}"
         raise AssertionError(
-            f"hex {visible:02X} ({x},{y}): VGA/bus/OE {dut.failed_pins.value}, "
+            f"{picture} ({x},{y}): VGA/bus/OE {dut.failed_pins.value}, "
             f"expected {int(dut.failed_expected.value):02X}/C1/C9"
         )
 
@@ -207,6 +214,126 @@ async def test_raw_hex(dut):
     finally:
         dut.bulk_hex.value = 0
         dut.check_hex.value = 0
+
+
+KEY = (0x25, 0x5A, 0x3C)  # Distinct changes after the first real 00.
+
+
+def symbols(*levels):
+    # 64 pixel periods per ordinary symbol (>2 us), starting after reset fill.
+    return [change(64 * i, level) for i, level in enumerate(levels, 1)]
+
+
+@cocotb.test()
+async def test_startup_profile(dut):
+    """V2 / ADR 0001: prove unlock at the pins, not by inspecting key state."""
+    await start_hex(dut, 0)
+    # Repeated OUTs are indistinguishable from a stall. Neither consumes a
+    # key position, even across multiple commits. Each prefix stays literal.
+    await check_picture(dut, 0, *symbols(0, 0x25, 0x25))
+    await check_picture(dut, 0x25)
+    await check_picture(dut, 0x25, *symbols(0x25, 0x5A, 0x5A))
+    await check_picture(dut, 0x5A, *symbols(0x3C, 0x3C))
+    await check_picture(dut, 0x3C, *symbols(0x90))
+    await check_picture(dut, None)
+
+    # Each failed attempt gets a *B* reset. Within the trial, an A-only
+    # reset (wire returns to zero) and a perfect key must not re-arm B.
+    for attempt in (
+        KEY,                        # first real 25, not a reset-fill 00
+        (0, 1),                     # forced lock
+        (0, 0x26, 0x5A, 0x3C),      # wrong first change
+        (0, 0x25, 0x5B, 0x3C),      # wrong middle
+        (0, 0x25, 0x5A, 0x3D),      # wrong final
+        (0, 0x25, 0, *KEY),         # zero mid-key
+    ):
+        await reset_hex(dut, attempt[0])
+        await check_picture(dut, 0, *symbols(*attempt[1:], 0x90))
+        await check_picture(dut, 0x90, *symbols(0, *KEY, 0x90))
+        await check_picture(dut, 0x90)
+
+    # A B reset unlocks another attempt. Check every extended literal in
+    # the tag range at RTL, with a focused subset at gates (V10).
+    await reset_hex(dut, 0)
+    await check_picture(dut, 0, *symbols(*KEY, 0x91))
+    tags = (0xC0, 0xFF) if GATES else range(0xC0, 0x100)
+    literals = (0x91, 0x92, *tags)
+    try:
+        for visible, following in zip(literals, (*literals[1:], 0x90)):
+            dut.bulk_hex.value = int(0xC0 < visible < 0xFF)
+            await check_picture(dut, visible, *symbols(following))
+        await check_picture(dut, None)  # still extended, not raw
+    finally:
+        dut.bulk_hex.value = 0
+        dut.check_hex.value = 0
+
+
+def at_commit(offset, level):
+    # First capture at E, qualified change at E+5 (spec Host and commit timing).
+    return change(COMMIT + offset - 5, level)
+
+
+@cocotb.test()
+async def test_graphics_entry_exit(dut):
+    """V2/V7: deliberately early changes probe both sides of the cutoff."""
+    await start_hex(dut, 0)
+    # Free same-edge BEGIN waits. At its eventual commit an EXIT is consumed,
+    # not queued. A repeated 00 cannot escape the resulting black session.
+    await check_picture(dut, 0, *symbols(*KEY), at_commit(0, 0x90))
+    await check_picture(dut, 0x3C, at_commit(0, 0))
+    await check_picture(dut, None, *symbols(0))
+
+    # ADR 0001 / F4.3 recovery from held 00: drain >20 ms, force a change,
+    # then EXIT. The coincident BEGIN is also consumed, not replayed.
+    await check_picture(dut, None, change(100_000, 1), change(100_064, 0),
+                        at_commit(0, 0x90))
+    await check_picture(dut, 0)
+    await check_picture(dut, 0, *symbols(0x90, 0x91))
+    await check_picture(dut, 0x91, at_commit(-1, 0x90))
+
+    # A free same-edge EXIT waits too. A literal arriving while it waits
+    # must not replace the 00, even when held across another commit.
+    await check_picture(dut, None, at_commit(0, 0))
+    await check_picture(dut, None, *symbols(0x2A))
+    await check_picture(dut, 0)
+    await check_picture(dut, 0, at_commit(1, 0x90))
+    await check_picture(dut, 0, at_commit(-1, 0))
+    await check_picture(dut, None)
+
+    # A fresh BEGIN inside graphics also freezes its request. Ignore early
+    # EXIT, then recover with 01 already held and a fresh EXIT at commit-1.
+    await check_picture(dut, None, *symbols(1, 0x90, 0))
+    await check_picture(dut, None, *symbols(1))
+    await check_picture(dut, None, *symbols(1), at_commit(-1, 0))
+    # At commit+1 the new session accepts EXIT, unlike the coincident case.
+    await check_picture(dut, 0, *symbols(0x90), at_commit(1, 0))
+    await check_picture(dut, None)
+    await check_picture(dut, 0, at_commit(1, 0x90))
+
+    # Reset B with BEGIN outstanding, then with EXIT outstanding. The next
+    # complete picture is 00 and a first real 90 must again be literal.
+    await reset_hex(dut, 0x90)
+    await check_picture(dut, 0)
+    await check_picture(dut, 0x90)
+    await reset_hex(dut, 0)
+    await check_picture(dut, 0, *symbols(*KEY, 0x90))
+    await check_picture(dut, None, at_commit(1, 0))
+    await reset_hex(dut, 0x90)
+    await check_picture(dut, 0)
+    await check_picture(dut, 0x90)
+
+    # ADR 0001: deliberately lose a symbol during BEGIN, then follow normal
+    # software pacing. Drain, EXIT and re-entry each get nearly two refreshes
+    # (>33 ms); neutral 01 gets at least 64 clocks (>2 us), even if repeated.
+    for held in (0x00, 0x01):
+        await reset_hex(dut, 0)
+        await check_picture(dut, 0, *symbols(*KEY, 0x90, held))
+        await check_picture(dut, None)
+        await check_picture(dut, None, *symbols(0x01, 0x00))
+        await check_picture(dut, 0)
+        await check_picture(dut, 0, *symbols(0x90))
+        await check_picture(dut, None)
+    dut.check_hex.value = 0
 
 
 @cocotb.test()
