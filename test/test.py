@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: © 2024 Tiny Tapeout
 # SPDX-License-Identifier: Apache-2.0
 
+import os
+
 import cocotb
 from cocotb.clock import Clock
 from cocotb.triggers import FallingEdge, ReadOnly, RisingEdge, Timer
@@ -114,3 +116,160 @@ async def test_reset_refresh(dut):
     await Timer(1, unit="ns")
     assert dut.uo_out.value == 0x08  # Unlike ena, reset waits for a rising edge.
     assert await sample(dut) == 0x88
+
+
+# Spec V1 / F5.3. Draw the five distinct rows, not a copy of g..a masks.
+GLYPHS = (
+    ".###. #...# ..... #...# .###.",  # 0
+    "..... ....# ..... ....# .....",
+    ".###. ....# .###. #.... .###.",
+    ".###. ....# .###. ....# .###.",
+    "..... #...# .###. ....# .....",
+    ".###. #.... .###. ....# .###.",
+    ".###. #.... .###. #...# .###.",
+    ".###. ....# ..... ....# .....",
+    ".###. #...# .###. #...# .###.",
+    ".###. #...# .###. ....# .###.",
+    ".###. #...# .###. #...# .....",  # A
+    "..... #.... .###. #...# .###.",  # b
+    ".###. #.... ..... #.... .###.",  # C
+    "..... ....# .###. #...# .###.",  # d
+    ".###. #.... .###. #.... .###.",  # E
+    ".###. #.... .###. #.... .....",  # F
+)
+PERIOD_PS = 2 * HALF_PERIOD_PS
+REFRESH = 800 * 525
+COMMIT = 800 * 480
+GATES = os.getenv("GATES") == "yes"
+
+
+def draw_hex(value):
+    cells = 0
+    for left, digit in ((128, value >> 4), (352, value & 15)):
+        rows = GLYPHS[digit].split()
+        for y, row in enumerate((0, 1, 1, 1, 2, 3, 3, 3, 4), 96 // 32):
+            for x, cell in enumerate(rows[row], left // 32):
+                if cell == "#":
+                    cells |= 1 << (20 * y + x)
+    return cells
+
+
+async def start_hex(dut, initial):
+    clock = Clock(dut.clk, PERIOD_PS, unit="ps", impl="gpi")
+    dut.check_hex.value = 0
+    dut.ui_in.value = initial
+    dut.uio_in.value = 0
+    await reset(dut, clock)
+    await Timer(1, unit="ns")  # Past the falling-edge monitor, before pixel 0.
+    dut.check_hex.value = 1
+
+
+def change(edge, level, lead_ps=10_000):
+    """Time relative to the start of a picture, lead before the named rise."""
+    return edge * PERIOD_PS + HALF_PERIOD_PS - 1000 - lead_ps, level
+
+
+async def check_picture(dut, visible, *changes):
+    dut.picture.value = draw_hex(visible)
+    start = int(dut.hex_clocks.value)
+    elapsed = 0
+    for when, level in changes:
+        await Timer(when - elapsed, unit="ps")
+        dut.ui_in.value = level
+        elapsed = when
+    await Timer(REFRESH * PERIOD_PS - elapsed, unit="ps")
+    assert int(dut.hex_clocks.value) == start + REFRESH
+    error = int(dut.first_error.value)
+    if error:
+        y, x = divmod(error - 1 - start, 800)
+        raise AssertionError(
+            f"hex {visible:02X} ({x},{y}): VGA/bus/OE {dut.failed_pins.value}, "
+            f"expected {int(dut.failed_expected.value):02X}/C1/C9"
+        )
+
+
+@cocotb.test()
+async def test_raw_hex(dut):
+    """V1: idle 00, force raw with 01, then display every literal under lock."""
+    await start_hex(dut, 0)
+    # Deliberately phase-controlled, one request per refresh, changing during
+    # the active picture. This tests commit, not the host's 20 ms guarantee.
+    middle = 240 * 800
+    await check_picture(dut, 0, change(middle, 1))
+    directed = (1, 0x2A, 0x80, 0xBA, 0xFF)
+    values = directed if GATES else range(1, 256)  # focused gates per V10
+    try:
+        for index, visible in enumerate(values):
+            dut.bulk_hex.value = int(visible not in directed)
+            following = values[index + 1] if index + 1 < len(values) else 0
+            await check_picture(dut, visible, change(middle, following))
+        await check_picture(dut, 0)  # real 00, not just the reset picture
+    finally:
+        dut.bulk_hex.value = 0
+        dut.check_hex.value = 0
+
+
+@cocotb.test()
+async def test_cpu_qualification(dut):
+    """V2 / F4.4: pin timing relative to the free (0,480) commit."""
+    await start_hex(dut, 0x2A)  # First real level is nonzero.
+    await check_picture(dut, 0)
+
+    # First sampled at E, consumed at E+5. Only the first of these three
+    # changes is early enough for the commit in its own refresh.
+    await check_picture(dut, 0x2A, change(COMMIT - 6, 0x80, 1_500))
+    await check_picture(dut, 0x80, change(COMMIT - 5, 0xBA, 17_000))
+    await check_picture(dut, 0x80)
+    await check_picture(dut, 0xBA, change(COMMIT - 4, 0xFF, 3_500))
+    await check_picture(dut, 0xBA)
+
+    # Deliberately short pulses: a premature acceptance could reach this
+    # commit, but a newly qualified return to FF could not hide it.
+    for width in (1, 2, 3):
+        await check_picture(dut, 0xFF, change(COMMIT - 2 - width, 0x33),
+                            change(COMMIT - 2, 0xFF))
+    # Split the transition around a sample by <1T. The temporary 0F must
+    # not qualify by itself or contribute samples to the whole-byte 00.
+    await check_picture(dut, 0xFF, change(COMMIT - 6, 0x0F, 12_000),
+                        change(COMMIT - 6, 0x00, -12_000))
+    await check_picture(dut, 0xFF)
+
+    # Exactly four samples of 11, then replacement already on the wires.
+    await check_picture(dut, 0, change(COMMIT - 6, 0x11), change(COMMIT - 2, 0x2A))
+    await check_picture(dut, 0x11)
+    # Several ordinary symbols (>2 us each) supersede one another; a held
+    # result and repeated writes of that level survive multiple commits.
+    await check_picture(dut, 0x2A, change(100, 0x12), change(152, 0x34),
+                        change(204, 0x56), change(256, 0x56))
+    for _ in range(3):
+        await check_picture(dut, 0x56)
+    dut.check_hex.value = 0
+
+
+if not GATES:
+    @cocotb.test()
+    async def test_qualified_events(dut):
+        """V2: count consumer pulses that would leave an identical VGA image."""
+        dut.ena.value = 1
+        dut.rst_n.value = 0
+        dut.ui_in.value = 0
+        dut.uio_in.value = 0
+        clock = Clock(dut.clk, PERIOD_PS, unit="ps")
+        clock.start(start_high=False)
+        for first in (0, 0x25, 0):
+            # Reset fill is not a sample even if it equals the first level.
+            # A glitch then a return to the accepted value is not a change.
+            # The final two words are first captured at E=27 and E=31.
+            levels = ([first] * 16 + [first ^ 0xFF] * 3 + [first] * 8
+                      + [0x12] * 4 + [0x34] * 16)
+            events = {5: first, 32: 0x12, 36: 0x34}
+            for edge in range(-3, len(levels)):
+                await FallingEdge(dut.clk)
+                dut.rst_n.value = int(edge >= 0)
+                dut.ui_in.value = levels[edge] if edge >= 0 else 0
+                assert await sample(dut) == 0x88
+                assert dut.consumed.value == int(edge in events), (
+                    f"first={first:02X}, edge={edge}: unexpected event timing"
+                )
+                if edge in events:
+                    assert dut.consumed_byte.value == events[edge]
