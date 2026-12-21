@@ -3,9 +3,9 @@ project:
   title:        "smolgpu" # Project title
   author:       "Nikhil Raghavendra" # Your name
   discord:      ""      # Your discord username, for communication and automatically assigning you a Tapeout role (optional)
-  description:  "A VGA display coprocessor for smolcpu." # One line description of what your project does
+  description:  "VGA coprocessor for smolcpu with hex output, double-buffered graphics and flash video." # One line description of what your project does
   language:     "Verilog" # other examples include SystemVerilog, Amaranth, VHDL, etc
-  clock_hz:     0       # Clock frequency in Hz (or 0 if not applicable)
+  clock_hz:     25200000 # Clock frequency in Hz (or 0 if not applicable)
 
   # How many tiles your design occupies? A single tile is about 202x155 uM.
   tiles: "1x1"          # Valid values: 1x1, 1x2, 2x2, 3x2, 4x2, 6x2, 8x2, 3x4, 4x4, 5x4, 6x4 or 8x4
@@ -23,34 +23,34 @@ project:
 # This section is for the datasheet/website. Use descriptive names (e.g., RX, TX, MOSI, SCL, SEG_A, etc.).
 pinout:
   # Inputs
-  ui[0]: ""
-  ui[1]: ""
-  ui[2]: ""
-  ui[3]: ""
-  ui[4]: ""
-  ui[5]: ""
-  ui[6]: ""
-  ui[7]: ""
+  ui[0]: "CPU_D0"
+  ui[1]: "CPU_D1"
+  ui[2]: "CPU_D2"
+  ui[3]: "CPU_D3"
+  ui[4]: "CPU_D4"
+  ui[5]: "CPU_D5"
+  ui[6]: "CPU_D6"
+  ui[7]: "CPU_D7"
 
   # Outputs
-  uo[0]: ""
-  uo[1]: ""
-  uo[2]: ""
-  uo[3]: ""
-  uo[4]: ""
-  uo[5]: ""
-  uo[6]: ""
-  uo[7]: ""
+  uo[0]: "R1"
+  uo[1]: "G1"
+  uo[2]: "B1"
+  uo[3]: "VSYNC_N"
+  uo[4]: "R0"
+  uo[5]: "G0"
+  uo[6]: "B0"
+  uo[7]: "HSYNC_N"
 
   # Bidirectional pins
-  uio[0]: ""
-  uio[1]: ""
-  uio[2]: ""
-  uio[3]: ""
-  uio[4]: ""
-  uio[5]: ""
-  uio[6]: ""
-  uio[7]: ""
+  uio[0]: "FLASH_CS_N"
+  uio[1]: "DQ0"
+  uio[2]: "DQ1"
+  uio[3]: "SCK"
+  uio[4]: "DQ2"
+  uio[5]: "DQ3"
+  uio[6]: "RAM_A_CE_N"
+  uio[7]: "RAM_B_CE_N"
 
 # Do not change!
 yaml_version: 6
