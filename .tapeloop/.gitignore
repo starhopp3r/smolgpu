@@ -1,0 +1,8 @@
+# Written by TapeLoop. Stage results, run logs, CI downloads, sub-agent working copies and handoffs are machine-local; project.json is shared.
+# See docs/adr/0003-project-model.md, 0004-chip-tools.md and 0005-ci-checks.md in TapeLoop's repository.
+state.json
+state.lock
+runs/
+ci/
+worktrees/
+handoffs/
