@@ -21,6 +21,7 @@ module tt_um_starhopp3r_smolgpu (
   // (x,y) is the pixel to launch on the next rising edge.
   reg [9:0] x, y;
   reg [7:0] vga;
+  wire [9:0] next_y = y == 10'd524 ? 10'd0 : y + 10'd1;
   wire active  = x < 10'd640 && y < 10'd480;
   wire hsync_n = !(x >= 10'd656 && x < 10'd752);
   wire vsync_n = !(y >= 10'd490 && y < 10'd492);
@@ -53,38 +54,72 @@ module tt_um_starhopp3r_smolgpu (
 
   // Until uploads and swaps exist, both pages are always invalid. The only
   // graphics state encodes front A / back B; EXIT discards that assignment.
-  localparam HEX = 1'b0, EMPTY_FRONT_A = 1'b1;
+  localparam [1:0] HEX = 2'd0, EMPTY_FRONT_A = 2'd1, VIDEO = 2'd2;
   localparam [1:0] FREE = 2'd0, BEGIN_REQ = 2'd1, EXIT_REQ = 2'd2;
   wire commit = x == 10'd0 && y == 10'd480;
-  reg source;
-  reg [1:0] pending;
-  reg [7:0] requested_hex, visible_hex;
+  reg [1:0] source, pending;
+  reg [7:0] requested_level, visible_hex;
   always @(posedge clk) begin
     if (!rst_n) begin
-      source        <= HEX;
-      pending       <= FREE;
-      requested_hex <= 8'h00;
-      visible_hex   <= 8'h00;
+      source          <= HEX;
+      pending         <= FREE;
+      requested_level <= 8'h00;
+      visible_hex     <= 8'h00;
     end else begin
       // Snapshot prior requests only. The link still consumes every change
       // while a boundary is pending, including on the commit edge itself.
-      if (commit) visible_hex <= requested_hex;
+      if (commit) begin
+        visible_hex <= requested_level;
+        if (pending == BEGIN_REQ) source <= EMPTY_FRONT_A;
+        else if (pending == EXIT_REQ) source <= HEX;
+        else if (source != EMPTY_FRONT_A)
+          source <= profile == EXTENDED && requested_level == 8'h84 ? VIDEO : HEX;
+      end
       if (pending != FREE) begin
-        if (commit) begin
-          source <= pending == BEGIN_REQ ? EMPTY_FRONT_A : HEX;
-          pending <= FREE;
-        end
+        if (commit) pending <= FREE;
       end else if (qualified_event) begin
         if (profile == EXTENDED && event_byte == 8'h90)
           pending <= BEGIN_REQ;
-        else if (source == HEX)
-          requested_hex <= event_byte;
+        else if (source != EMPTY_FRONT_A)
+          requested_level <= event_byte;
         else if (event_byte == 8'h00) begin
           pending <= EXIT_REQ;
-          requested_hex <= 8'h00;
+          requested_level <= 8'h00;
         end
       end
     end
+  end
+
+  // Paused slot zero (84). Prepare Y on the previous line, including 524->0.
+  // The header is stable until x wraps; serialize it without a shift register.
+  wire video = source == VIDEO;
+  wire select_flash = video && ((x >= 10'd708 && next_y < 10'd480) ||
+                                (x < 10'd638 && y < 10'd480));
+  wire serial = select_flash && x >= 10'd708 && x < 10'd780;
+  wire [31:0] header = {8'h6B, 10'd0, next_y[8:2], 7'd0};
+  // Pairs 716/717 through 778/779 send bits 31..0. The initial bit is 0.
+  localparam [9:0] LAST_BIT_X = 10'd778;
+  wire [4:0] bit_index = LAST_BIT_X[5:1] - x[5:1];
+
+  // SCK is only an output. Fast through the last dummy rise at 795, then
+  // two pixel periods per half-cycle from 796 across wrap to the fall at 636.
+  wire fast = x >= 10'd717 && x < 10'd796;
+  wire slow = x >= 10'd796 || x < 10'd636;
+  reg flash_cs_n, sck, dq0, dq0_oe;
+  always @(posedge clk) begin
+    flash_cs_n <= !rst_n || !select_flash;
+    sck        <= rst_n && select_flash && ((fast && x[0]) || (slow && x[1]));
+    dq0_oe     <= rst_n && serial;
+    dq0        <= rst_n && serial && x >= 10'd716 && header[bit_index];
+  end
+
+  // Sample at prior x799, then 3:4:635. The latch feeds the VGA register
+  // on the next edge and keeps the last color even after CS# rises at 638.
+  reg [3:0] pixel;
+  always @(posedge clk) begin
+    if (!rst_n) pixel <= 4'd0;
+    else if (x == 10'd799 || (x < 10'd636 && x[1:0] == 2'b11))
+      pixel <= flash_cs_n ? 4'd0 : {uio_in[5:4], uio_in[2:1]};
   end
 
   // One decoder, shared by the two digits. Bits 6..0 are g..a.
@@ -125,7 +160,10 @@ module tt_um_starhopp3r_smolgpu (
   wire upper = row >= 5'd4 && row <= 5'd6 && ((left_side && seg[5]) || (right_side && seg[1]));
   wire lower = row >= 5'd8 && row <= 5'd10 && ((left_side && seg[4]) || (right_side && seg[2]));
   wire cyan = active && source == HEX && (bars || upper || lower);
-  wire [2:0] bgr = {cyan, cyan, 1'b0};
+  wire [2:0] hex_bgr = {cyan, cyan, 1'b0};
+  // RGBI r,g,b,i: intensity supplies all three low bits. Hex bypasses RGBI.
+  wire [2:0] bgr_hi = active && video ? {pixel[1], pixel[2], pixel[3]} : hex_bgr;
+  wire [2:0] bgr_lo = active && video ? {3{pixel[0]}} : hex_bgr;
 
   always @(posedge clk) begin
     if (!rst_n) begin
@@ -134,22 +172,22 @@ module tt_um_starhopp3r_smolgpu (
       vga <= VGA_BLACK;
     end else begin
       // Launch both Tiny VGA color planes and sync from the same coordinates.
-      vga <= {hsync_n, bgr, vsync_n, bgr};
+      vga <= {hsync_n, bgr_lo, vsync_n, bgr_hi};
       if (x == 10'd799) begin
         x <= 10'd0;
-        y <= y == 10'd524 ? 10'd0 : y + 10'd1;
+        y <= next_y;
       end else begin
         x <= x + 10'd1;
       end
     end
   end
 
-  // Hex and an invalid front need no reads. Release even with clk stopped.
+  // Release even with clk stopped. Both RAM selects remain inactive.
   assign uo_out  = ena ? vga : VGA_BLACK;
-  assign uio_out = 8'hC1;                 // CS#/CE# high, SCK low
-  assign uio_oe  = ena ? 8'hC9 : 8'h00;   // DQ released
+  assign uio_out = ena ? {2'b11, 2'b00, sck, 1'b0, dq0, flash_cs_n} : 8'hC1;
+  assign uio_oe  = ena ? {4'b1100, 2'b10, dq0_oe, 1'b1} : 8'h00;
 
-  wire _unused = &{uio_in, 1'b0};
+  wire _unused = &{uio_in[7:6], uio_in[3], uio_in[0], 1'b0};
 
 endmodule
 

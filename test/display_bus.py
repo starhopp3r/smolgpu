@@ -265,7 +265,7 @@ class DisplayBus:
                 self.active.fall()
         self.high = high
 
-    async def tick(self, out=None, oe=0, *, cold=False):
+    async def tick(self, out=None, oe=0, *, cold=False, sync_only=False):
         dut = self.dut
         await RisingEdge(dut.clk)
         # Do not race the Verilog pre_dq sampler with the controller's launch.
@@ -288,8 +288,11 @@ class DisplayBus:
                 if (self.active != device or device.opcode not in (0x6B, 0x0B)
                         or device.count - int(high) < start):
                     raise BusError("early drive or late release")
+        # An absent device may leave RGB unresolved. Never mask either sync.
+        vga = dut.uo_out.value
+        pins = (int(vga[7]) << 7 | int(vga[3]) << 3) if sync_only else int(vga)
         return Sample(str(dut.pre_dq.value).upper(), str(dut.dq.value).upper(),
-                      int(dut.uo_out.value), int(dut.uio_out.value), int(dut.uio_oe.value))
+                      pins, int(dut.uio_out.value), int(dut.uio_oe.value))
 
     async def abort(self):
         """Discard an injected malformed frame, not any physical writes."""

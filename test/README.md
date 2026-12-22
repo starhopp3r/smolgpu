@@ -15,8 +15,43 @@ that image can already contain the payload before CE# release.
 The controller generates the test transactions while the ASIC is deselected.
 QE is a fixture setting, not flash programming. The delay sweeps replay enable
 transitions, not analog waveforms. Missing returns are unconstrained, not
-internal misses. These checks do not establish actual power-up, electrical
-margins, vendor guarantees or ASIC scanout.
+internal misses. The controller tests alone do not exercise ASIC scanout.
+
+## Paused flash scanout (V3/V4, issue #6)
+
+`test_flash_scanout` in `test_flash.py` sends `00 25 5A 3C 84` and checks
+slot zero. The flash model decodes the ASIC's actual pins. A separate source
+image (`random.Random(0x6B84)` with directed edges and a color ramp) and a
+literal Tiny VGA palette check all 307,200 active pixels. The controller's
+waveform is an expectation only; the controller never drives this test.
+
+The RTL and gate runs below each decoded 480 flash-only `6B` reads per
+refresh, four reads per address from `000000` to `003B80` in steps of `80`
+hex. Select at prior x=708, `CB` through 779, `C9` from 780; 32 serial and
+eight dummy clocks at 2T, then 160 quad clocks at 4T (nominal 12.6 and
+6.3 MHz). The first and last captures at x=799 and 635 were `1` and `B` on
+all normal lines. The last color persisted through 639 after release at 638.
+No blank-target reads. The second refresh injects missing data on line 0,
+corruption on line 1 and deliberately narrow first/last capture windows on
+line 2. Only active RGB is unconstrained for missing data. The test also
+checks return to literal `2A`, reset and stopped-clock deselection in each
+bus phase. This does **not** establish electrical margins or vendor support
+for an SCK rate change while selected (research F1.4). Playback is #7.
+
+Reproduce with the RTL and gate commands below. Each writes `flash.csv`
+(decoded reads, including fault cases) and `flash.ppm` (first refresh,
+one pin-derived pixel per block) under `sim_build/rtl/` or `sim_build/gl/`.
+The two runs produced byte-identical files. Local evidence in `.tapeloop/runs/`:
+
+- `20261222T121527Z-test/reports/tb.vcd`: before implementation, first
+  select stayed idle at (708,524) on `129e57b`.
+- `20261222T121743Z-test` and `20261222T123758Z-gl-test`: Icarus 13.0,
+  cocotb 2.1.0, 9/9 RTL and 8/8 gate tests passed.
+- `tt_synth` before/after (`20261222T121215Z-synth`, `20261222T123542Z-synth`):
+  568 → 760 cells, 8661.7188 → 10960.488 µm² of estimated cell area
+  (+192 cells, +2298.7692 µm²). These are synthesis estimates, not utilisation.
+- `20261222T123619Z-harden`: 938 cells, 41.971% utilisation for this
+  increment, not the complete Target A design.
 
 ## Offline RGBI tools (V8, issue #5)
 
