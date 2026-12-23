@@ -172,7 +172,7 @@ def change(edge, level, lead_ps=10_000):
     return edge * PERIOD_PS + HALF_PERIOD_PS - 1000 - lead_ps, level
 
 
-async def check_picture(dut, visible, *changes):
+async def check_picture(dut, visible, *changes, clocks=REFRESH):
     """None is an invalid front: no lit cells, still check sync and idle bus."""
     dut.picture.value = 0 if visible is None else draw_hex(visible)
     start = int(dut.hex_clocks.value)
@@ -181,8 +181,8 @@ async def check_picture(dut, visible, *changes):
         await Timer(when - elapsed, unit="ps")
         dut.ui_in.value = level
         elapsed = when
-    await Timer(REFRESH * PERIOD_PS - elapsed, unit="ps")
-    assert int(dut.hex_clocks.value) == start + REFRESH
+    await Timer(clocks * PERIOD_PS - elapsed, unit="ps")
+    assert int(dut.hex_clocks.value) == start + clocks
     error = int(dut.first_error.value)
     if error:
         y, x = divmod(error - 1 - start, 800)
