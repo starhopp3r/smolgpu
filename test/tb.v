@@ -19,9 +19,34 @@ module tb ();
   reg ena;
   reg [7:0] ui_in;
   tri [7:0] uio_in;
-  wire [7:0] uo_out;
-  wire [7:0] uio_out;
-  wire [7:0] uio_oe;
+  wire [7:0] asic_vga, asic_out, asic_oe;
+`ifdef GL_TEST
+  wire [7:0] uo_out = asic_vga;
+  wire [7:0] uio_out = asic_out;
+  wire [7:0] uio_oe = asic_oe;
+`else
+  // Only the wrap test selects this second DUT. It uses the same CPU link,
+  // display logic and resolved bus; only raster positions come from the bench.
+  reg accelerated = 0;
+  reg [18:0] wrap_pos;
+  wire [9:0] wrap_y = wrap_pos / 800;
+  wire [9:0] wrap_x = wrap_pos % 800;
+  wire [7:0] wrap_vga, wrap_out, wrap_oe;
+  wire [7:0] uo_out = accelerated ? wrap_vga : asic_vga;
+  wire [7:0] uio_out = accelerated ? wrap_out : asic_out;
+  wire [7:0] uio_oe = accelerated ? wrap_oe : asic_oe;
+  always @(posedge clk) begin
+    if (accelerated) begin
+      if (!rst_n || wrap_pos == 419999) wrap_pos <= 0;
+      else wrap_pos <= wrap_pos + 1;
+    end
+  end
+  smolgpu_display wrap_dut (
+    .clk(clk), .rst_n(rst_n && accelerated), .ena(ena),
+    .x(wrap_x), .y(wrap_y), .next_y(wrap_y == 524 ? 10'd0 : wrap_y + 10'd1),
+    .ui_in(ui_in), .uo_out(wrap_vga), .uio_in(uio_in), .uio_out(wrap_out), .uio_oe(wrap_oe)
+  );
+`endif
 
   // Display Pmod (spec V3). Do not gate the ASIC pins with ena here: the
   // harness must see a failure to release. Only controls have passive bias.
@@ -102,10 +127,10 @@ module tb ();
 
   tt_um_starhopp3r_smolgpu user_project (
       .ui_in  (ui_in),    // Dedicated inputs
-      .uo_out (uo_out),   // Dedicated outputs
+      .uo_out (asic_vga), // Dedicated outputs
       .uio_in (uio_in),   // IOs: Input path
-      .uio_out(uio_out),  // IOs: Output path
-      .uio_oe (uio_oe),   // IOs: Enable path (active high: 0=input, 1=output)
+      .uio_out(asic_out), // IOs: Output path
+      .uio_oe (asic_oe),  // IOs: Enable path (active high: 0=input, 1=output)
       .ena    (ena),      // enable - goes high when design is selected
       .clk    (clk),      // clock
       .rst_n  (rst_n)     // not reset

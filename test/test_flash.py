@@ -12,7 +12,7 @@ from cocotb.utils import get_sim_time
 
 import rgbi
 from display_bus import Controller, DisplayBus, FLASH, Frame
-from test import GATES, KEY, PERIOD_PS, REFRESH, check_bus, check_picture, expected_vga, symbols
+from test import COMMIT, GATES, KEY, PERIOD_PS, REFRESH, check_bus, check_picture, expected_vga, symbols
 
 
 # Tiny VGA bytes including inactive sync, in RGBI order (not the packer's LUT).
@@ -32,17 +32,17 @@ def fixture():
     return bytes(pixels)
 
 
-async def enter_flash(bus, visible, *levels):
+async def enter_flash(bus, visible, *levels, control=0x84):
     """At the falling edge before (0,0), check hex up to the first select."""
     dut = bus.dut
     await Timer(1, unit='ns')  # Past the falling-edge hex checker.
     dut.check_hex.value = 1
-    await check_picture(dut, visible, *symbols(*levels, 0x84), clocks=PREFETCH)
+    await check_picture(dut, visible, *symbols(*levels, control), clocks=PREFETCH)
     dut.check_hex.value = 0
     bus.source = 'video'
 
 
-async def reset_and_unlock(bus):
+async def reset_and_unlock(bus, control=0x84):
     dut = bus.dut
     dut.ui_in.value = 0
     dut.rst_n.value = 0
@@ -52,7 +52,7 @@ async def reset_and_unlock(bus):
         assert (row.vga, row.out, row.oe) == (0x88, 0xC1, 0xC9)
     await FallingEdge(dut.clk)
     dut.rst_n.value = 1
-    await enter_flash(bus, 0, *KEY)
+    await enter_flash(bus, 0, *KEY, control=control)
 
 
 async def check_edges(dut):
@@ -67,9 +67,9 @@ async def check_edges(dut):
         previous = now
 
 
-async def scan_line(bus, y, codes, *, probe=False):
+async def scan_line(bus, y, codes, *, slot=0, probe=False):
     """One 800T window: prior x708 through target x707, including the idle tail."""
-    address = 128 * (y // 4)
+    address = 16384 * slot + 128 * (y // 4)
     header = b'\x6b' + address.to_bytes(3, 'big')
     # Controller is an independent transmitter oracle; only the ASIC drives.
     levels, first, half = Controller.waveform(FLASH, header, dummy=8, returns=160)
@@ -111,9 +111,12 @@ async def scan_line(bus, y, codes, *, probe=False):
     return rendered, captured[0], captured[-1]
 
 
-async def blank(bus, end):
-    # After target 479 x707: no prefetch for any blank target, even with 84 held.
+async def blank(bus, end, *, coincident=None):
+    # After target 479 x707: no prefetch for any blank target, even when paused.
     for pos in range(479 * 800 + 708, end):
+        if coincident is not None and pos == COMMIT - 5:  # capture E, qualify E+5
+            await FallingEdge(bus.dut.clk)
+            bus.dut.ui_in.value = coincident
         y, x = divmod(pos, 800)
         row = await bus.tick()
         assert (row.vga, row.out, row.oe) == (expected_vga(x, y), 0xC1, 0xC9), (x, y)
