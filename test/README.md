@@ -53,6 +53,56 @@ The two runs produced byte-identical files. Local evidence in `.tapeloop/runs/`:
 - `20261222T123619Z-harden`: 938 cells, 41.971% utilisation for this
   increment, not the complete Target A design.
 
+## Autonomous playback (V4/V8, issue #7)
+
+`test_playback.py` uses `rgbi.pattern(slot)` with a three-nibble slot marker
+and, for complete frames, two final codes from `random.Random(0x6B07 + slot)`.
+The flash model serves packed bytes by the decoded `6B` addresses. The VGA
+checker uses the original pixels, not the packed flash or DUT state. Each
+complete video refresh checks 480 reads, 307,200 active pixels, sync and
+blanking. No RAM selection, writes or mixed slots were observed.
+
+**Top pins, RTL and gates.** `test_playback_controls` exercises `80`…`8F`.
+Compare `sim_build/{rtl,gl}/playback.csv` (16,800 reads in 35 video
+refreshes) and the pin-derived `playback-NNNN.ppm` images alongside them.
+`NNNN` is the zero-based refresh index. Slot × refresh count, in order
+(decimal slots; bracketed events aren't additional video refreshes):
+
+```text
+0×4  1×2  [hex 2A]  0×2  512×7  513×1  256×4  257×1  768×3
+0×5  1×3  0×1  [graphics, EXIT]  768×1  [B reset, unlock]  512×1
+```
+
+Held `80` advanced without host changes. A short `2A` did not restart;
+a displayed `2A` did. `82` qualifying at commit waited another refresh.
+`86` froze phases 1 and 3 without stopping reads. `87` → `8D` changes range
+while paused at slot 768, phase 1; the slot marker and the timing of the
+next advance check that both reset. Bank 1 and slot 1 started at `400000`
+and `004000`. The test deliberately schedules some changes
+within a refresh; this is not a host pacing or device timing measurement.
+
+**Accelerated RTL only.** `test_playback_wrap` drives raster positions on a
+second `smolgpu_display`, not the top's counters. It skips from the first
+line's idle tail to commit and then to prefetch, never changing playback
+state. `sim_build/rtl/wrap.csv` recorded 5,122 first-line markers: bank 1
+(`81`) slots 256…511 four times each then 256, and full span (`88`) slots
+0…1023 four times each then 0. Both sides of each wrap were scanned in full
+without a jump between them. The final `FFFB80` read covered `FFFBCF`,
+including the last two rendered codes. The four complete images are saved
+as `wrap-NNNN.ppm` beside the CSV. This is not a full-duration pin run.
+
+Initial runs under `.tapeloop/runs/` (Icarus 13.0, cocotb 2.1.0), before
+strengthening the paused range change and retaining the images. The fixture
+seed above is independent of cocotb's per-run seed in `reports/results.xml`:
+
+- `20261223T115102Z-test`: before playback, `80` left CS# high at (708,524).
+- `20261223T120548Z-test`: before limiting carry to full span, bank 1's
+  wrap failed on address bit 23 at x=732. Both failures saved `reports/tb.vcd`.
+- `20261223T121356Z-test`: full RTL 11/11, cocotb seed `1798028037`.
+- `20261223T125641Z-harden` → `20261223T125822Z-gl-test`: gate 9/9,
+  cocotb seed `1798030703`. The accelerated wrap and isolated CPU link
+  instances are RTL-only. Reproduce with the commands below.
+
 ## Offline RGBI tools (V8, issue #5)
 
 Use Python 3.9+ and FFmpeg with `scale=...:reset_sar=1` on `PATH` for media.

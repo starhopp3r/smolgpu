@@ -16,12 +16,37 @@ module tt_um_starhopp3r_smolgpu (
     input  wire       rst_n     // Synchronous active-low reset
 );
 
-  localparam [7:0] VGA_BLACK = 8'h88;  // Both syncs inactive
-
   // (x,y) is the pixel to launch on the next rising edge.
   reg [9:0] x, y;
-  reg [7:0] vga;
   wire [9:0] next_y = y == 10'd524 ? 10'd0 : y + 10'd1;
+  always @(posedge clk) begin
+    if (!rst_n) begin
+      x <= 10'd0;
+      y <= 10'd0;
+    end else if (x == 10'd799) begin
+      x <= 10'd0;
+      y <= next_y;
+    end else begin
+      x <= x + 10'd1;
+    end
+  end
+
+  smolgpu_display display (
+    .clk(clk), .rst_n(rst_n), .ena(ena), .x(x), .y(y), .next_y(next_y),
+    .ui_in(ui_in), .uo_out(uo_out), .uio_in(uio_in), .uio_out(uio_out), .uio_oe(uio_oe)
+  );
+endmodule
+
+// Consume one raster position per rising edge. next_y is the following
+// line, including 524->0, for the flash header sent during horizontal blank.
+module smolgpu_display (
+    input  wire       clk, rst_n, ena,
+    input  wire [9:0] x, y, next_y,
+    input  wire [7:0] ui_in, uio_in,
+    output wire [7:0] uo_out, uio_out, uio_oe
+);
+  localparam [7:0] VGA_BLACK = 8'h88;  // Both syncs inactive
+  reg [7:0] vga;
   wire active  = x < 10'd640 && y < 10'd480;
   wire hsync_n = !(x >= 10'd656 && x < 10'd752);
   wire vsync_n = !(y >= 10'd490 && y < 10'd492);
@@ -58,22 +83,25 @@ module tt_um_starhopp3r_smolgpu (
   localparam [1:0] FREE = 2'd0, BEGIN_REQ = 2'd1, EXIT_REQ = 2'd2;
   wire commit = x == 10'd0 && y == 10'd480;
   reg [1:0] source, pending;
-  reg [7:0] requested_level, visible_hex;
+  reg [7:0] requested_level, visible_level;
+  wire video = source == VIDEO;
+  wire want_video = profile == EXTENDED && requested_level[7:4] == 4'h8 &&
+                    pending == FREE && source != EMPTY_FRONT_A;
   always @(posedge clk) begin
     if (!rst_n) begin
       source          <= HEX;
       pending         <= FREE;
       requested_level <= 8'h00;
-      visible_hex     <= 8'h00;
+      visible_level   <= 8'h00;
     end else begin
       // Snapshot prior requests only. The link still consumes every change
       // while a boundary is pending, including on the commit edge itself.
       if (commit) begin
-        visible_hex <= requested_level;
+        visible_level <= requested_level;
         if (pending == BEGIN_REQ) source <= EMPTY_FRONT_A;
         else if (pending == EXIT_REQ) source <= HEX;
         else if (source != EMPTY_FRONT_A)
-          source <= profile == EXTENDED && requested_level == 8'h84 ? VIDEO : HEX;
+          source <= want_video ? VIDEO : HEX;
       end
       if (pending != FREE) begin
         if (commit) pending <= FREE;
@@ -90,13 +118,36 @@ module tt_um_starhopp3r_smolgpu (
     end
   end
 
-  // Paused slot zero (84). Prepare Y on the previous line, including 524->0.
+  // Compare against the last committed control, never intermediate levels.
+  // Pause holds the playback position only; scanout continues every refresh.
+  reg [9:0] slot;
+  reg [1:0] phase;
+  wire full_span = requested_level[3];
+  wire paused = requested_level[2];
+  wire [1:0] bank = requested_level[1:0];
+  // One shared counter: only full span carries into the bank bits.
+  wire [11:0] advanced = {slot, phase} + 12'd1;
+  wire range_change = full_span != visible_level[3] ||
+                      (!full_span && bank != visible_level[1:0]);
+  always @(posedge clk) begin
+    if (!rst_n || (commit && !want_video)) begin
+      slot  <= 10'd0;
+      phase <= 2'd0;
+    end else if (commit) begin
+      if (!video || range_change) begin
+        slot  <= full_span ? 10'd0 : {bank, 8'd0};
+        phase <= 2'd0;
+      end else if (!paused) begin
+        {slot, phase} <= full_span ? advanced : {bank, advanced[9:0]};
+      end
+    end
+  end
+
   // The header is stable until x wraps; serialize it without a shift register.
-  wire video = source == VIDEO;
   wire select_flash = video && ((x >= 10'd708 && next_y < 10'd480) ||
                                 (x < 10'd638 && y < 10'd480));
   wire serial = select_flash && x >= 10'd708 && x < 10'd780;
-  wire [31:0] header = {8'h6B, 10'd0, next_y[8:2], 7'd0};
+  wire [31:0] header = {8'h6B, slot, next_y[8:2], 7'd0};
   // Pairs 716/717 through 778/779 send bits 31..0. The initial bit is 0.
   localparam [9:0] LAST_BIT_X = 10'd778;
   wire [4:0] bit_index = LAST_BIT_X[5:1] - x[5:1];
@@ -151,7 +202,7 @@ module tt_um_starhopp3r_smolgpu (
   // Cell origins (4,3) and (11,3); the corners are always black.
   wire [4:0] col = x[9:5];
   wire [4:0] row = y[9:5];
-  wire [6:0] seg = segments(col < 5'd11 ? visible_hex[7:4] : visible_hex[3:0]);
+  wire [6:0] seg = segments(col < 5'd11 ? visible_level[7:4] : visible_level[3:0]);
   wire middle = (col >= 5'd5 && col <= 5'd7) || (col >= 5'd12 && col <= 5'd14);
   wire left_side  = col == 5'd4 || col == 5'd11;
   wire right_side = col == 5'd8 || col == 5'd15;
@@ -166,20 +217,9 @@ module tt_um_starhopp3r_smolgpu (
   wire [2:0] bgr_lo = active && video ? {3{pixel[0]}} : hex_bgr;
 
   always @(posedge clk) begin
-    if (!rst_n) begin
-      x   <= 10'd0;
-      y   <= 10'd0;
-      vga <= VGA_BLACK;
-    end else begin
-      // Launch both Tiny VGA color planes and sync from the same coordinates.
-      vga <= {hsync_n, bgr_lo, vsync_n, bgr_hi};
-      if (x == 10'd799) begin
-        x <= 10'd0;
-        y <= next_y;
-      end else begin
-        x <= x + 10'd1;
-      end
-    end
+    // Launch both Tiny VGA color planes and sync from the same coordinates.
+    if (!rst_n) vga <= VGA_BLACK;
+    else vga <= {hsync_n, bgr_lo, vsync_n, bgr_hi};
   end
 
   // Release even with clk stopped. Both RAM selects remain inactive.
