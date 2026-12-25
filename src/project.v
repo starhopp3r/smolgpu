@@ -77,16 +77,16 @@ module smolgpu_display (
     end
   end
 
-  // Until PRESENT, the front is invalid A (black, no reads). A full fill
-  // targets only B. EXIT discards the session at commit.
-  localparam [1:0] HEX = 2'd0, EMPTY_FRONT_A = 2'd1, VIDEO = 2'd2;
-  localparam [1:0] FREE = 2'd0, BEGIN_REQ = 2'd1, EXIT_REQ = 2'd2;
+  localparam [1:0] HEX = 2'd0, GRAPHICS = 2'd1, VIDEO = 2'd2;
+  localparam [1:0] FREE = 2'd0, BEGIN_REQ = 2'd1, EXIT_REQ = 2'd2, PRESENT_REQ = 2'd3;
   wire commit = x == 10'd0 && y == 10'd480;
   reg [1:0] source, pending;
   reg [7:0] requested_level, visible_level;
   wire video = source == VIDEO;
+  wire graphics = source == GRAPHICS;
   wire want_video = profile == EXTENDED && requested_level[7:4] == 4'h8 &&
-                    pending == FREE && source != EMPTY_FRONT_A;
+                    pending == FREE && !graphics;
+  wire present;
   always @(posedge clk) begin
     if (!rst_n) begin
       source          <= HEX;
@@ -98,9 +98,9 @@ module smolgpu_display (
       // while a boundary is pending, including on the commit edge itself.
       if (commit) begin
         visible_level <= requested_level;
-        if (pending == BEGIN_REQ) source <= EMPTY_FRONT_A;
+        if (pending == BEGIN_REQ) source <= GRAPHICS;
         else if (pending == EXIT_REQ) source <= HEX;
-        else if (source != EMPTY_FRONT_A)
+        else if (!graphics)
           source <= want_video ? VIDEO : HEX;
       end
       if (pending != FREE) begin
@@ -108,8 +108,10 @@ module smolgpu_display (
       end else if (qualified_event) begin
         if (profile == EXTENDED && event_byte == 8'h90)
           pending <= BEGIN_REQ;
-        else if (source != EMPTY_FRONT_A)
+        else if (!graphics)
           requested_level <= event_byte;
+        else if (present)
+          pending <= PRESENT_REQ;
         else if (event_byte == 8'h00) begin
           pending <= EXIT_REQ;
           requested_level <= 8'h00;
@@ -143,27 +145,49 @@ module smolgpu_display (
     end
   end
 
-  // Full fills: own one byte from its high tag through CE# release. The
-  // registered select (writing) distinguishes an active write from a queue
-  // entry. No other chip can be the back until swaps are supported.
+  // Roles change only at commit. Index physical validity by chip (A=0, B=1)
+  // so swapping does not destroy the previous front's history.
+  reg front_b;
+  reg [1:0] page_valid;
+  reg ram_a_n, ram_b_n, flash_cs_n, sck;
+  wire bus_idle = ram_a_n && ram_b_n && flash_cs_n && !sck;
+  wire writing = front_b ? !ram_a_n : !ram_b_n;
+  wire scan = graphics && page_valid[front_b];
+
+  // Own one byte from its high tag through CE# release. QUEUED includes
+  // the entire active write, even the edge that retires the last byte.
   localparam [1:0] NEED_HIGH = 2'd0, NEED_LOW = 2'd1, QUEUED = 2'd2, LOCKED = 2'd3;
   reg [1:0] fill;
   reg [7:0] staged;
   reg [13:0] cursor;  // {row, byte column}, both seven bits
-  reg writing;
-  wire token = source == EMPTY_FRONT_A && pending == FREE && qualified_event;
+  wire token = graphics && pending == FREE && qualified_event;
+  wire full = cursor[13:7] == 7'd120;
+  assign present = token && event_byte == 8'h91 && fill == NEED_HIGH && full && !writing;
   wire issue_write = x == 10'd652 && fill == QUEUED && !token;
   wire retire_write = x == 10'd676 && writing;
   wire select_back = issue_write || (writing && !retire_write);
 
   always @(posedge clk) begin
+    if (!rst_n || (commit && (pending == EXIT_REQ || (pending == BEGIN_REQ && !graphics)))) begin
+      front_b    <= 1'b0;
+      page_valid <= 2'b00;
+    end else if (commit && pending == PRESENT_REQ) begin
+      page_valid[!front_b] <= bus_idle;
+      if (bus_idle) front_b <= !front_b;
+    end else if (token && !present) begin
+      // Full replacement or fault: only the hidden page loses validity.
+      page_valid[!front_b] <= 1'b0;
+    end
+  end
+
+  always @(posedge clk) begin
     if (!rst_n || (commit && pending != FREE)) begin
-      cursor <= 14'd0;
+      cursor <= 14'd0;  // also the implicit full fill after a swap
       staged <= 8'd0;
-      fill   <= NEED_HIGH;
+      fill   <= rst_n && pending == PRESENT_REQ && !bus_idle ? LOCKED : NEED_HIGH;
     end else begin
-      if (token) begin
-        if (fill == NEED_HIGH && event_byte[7:4] == 4'hA && cursor[13:7] != 7'd120) begin
+      if (token && !present) begin
+        if (fill == NEED_HIGH && event_byte[7:4] == 4'hA && !full) begin
           staged[7:4] <= event_byte[3:0];
           fill <= NEED_LOW;
         end else if (fill == NEED_LOW && event_byte[7:4] == 4'hB) begin
@@ -204,6 +228,29 @@ module smolgpu_display (
     endcase
   end
 
+  // QPI 0B: ten 64-pixel groups. The first starts on the preceding
+  // line; 800 mod 64 = 32, but the low five phase bits still line up.
+  wire preline = x >= 10'd770;
+  wire lead = preline ? next_y < 10'd480 :
+              active && x < 10'd576 && x[5] && x[4:0] >= 5'd2;
+  wire tail = active && x < 10'd606 && !x[5] && x[4:0] < 5'd30;
+  wire select_front = scan && (lead || tail);
+  wire read_header = scan && lead && x[4:0] < 5'd20;
+  wire read_sck = select_front && x[0] && (lead ? x[4:0] >= 5'd5 : x[4:0] < 5'd28);
+  wire [6:0] read_row = preline ? next_y[8:2] : y[8:2];
+  wire [3:0] group = preline ? 4'd0 : x[9:6] + 4'd1;
+  reg [3:0] read_dq;
+  always @* begin
+    case (x[4:1])
+      4'd3: read_dq = 4'hB;
+      4'd6: read_dq = {2'd0, read_row[6:5]};
+      4'd7: read_dq = read_row[4:1];
+      4'd8: read_dq = {read_row[0], group[3:1]};
+      4'd9: read_dq = {group[0], 3'd0};
+      default: read_dq = 4'd0;  // opcode high and upper address nibbles
+    endcase
+  end
+
   // The header is stable until x wraps; serialize it without a shift register.
   wire select_flash = video && ((x >= 10'd708 && next_y < 10'd480) ||
                                 (x < 10'd638 && y < 10'd480));
@@ -220,23 +267,39 @@ module smolgpu_display (
   wire flash_sck = select_flash && ((fast && x[0]) || (slow && x[1]));
   wire write_sck = select_back && x >= 10'd655 && x <= 10'd673 && x[0];
   wire serial_bit = serial && x >= 10'd716 && header[bit_index];
-  reg flash_cs_n, sck, dq0_oe;
+  reg dq0_oe, quad_oe;
   reg [3:0] dq;
   always @(posedge clk) begin
     flash_cs_n <= !rst_n || !select_flash;
-    writing    <= rst_n && select_back;
-    sck        <= rst_n && (flash_sck || write_sck);
-    dq0_oe     <= rst_n && (serial || select_back);
-    dq         <= !rst_n ? 4'd0 : select_back ? write_dq : {3'd0, serial_bit};
+    ram_a_n    <= !rst_n || !(front_b ? select_back : select_front);
+    ram_b_n    <= !rst_n || !(front_b ? select_front : select_back);
+    sck        <= rst_n && (flash_sck || write_sck || read_sck);
+    dq0_oe     <= rst_n && (serial || select_back || read_header);
+    quad_oe    <= rst_n && (select_back || read_header);
+    dq         <= !rst_n ? 4'd0 : select_back ? write_dq :
+                  read_header ? read_dq : {3'd0, serial_bit};
   end
 
-  // Sample at prior x799, then 3:4:635. The latch feeds the VGA register
-  // on the next edge and keeps the last color even after CS# rises at 638.
+  // DQ is sampled before the registered fall, never used for control.
+  // Share the flash sample latch (x799, 3:4:635) with RAM's high nibble
+  // (X-2, X+2, ... X+26). For group zero X-2 is on the prior line.
+  wire [3:0] returned = {uio_in[5:4], uio_in[2:1]};
+  wire reading = front_b ? !ram_b_n : !ram_a_n;
+  wire [3:0] ram_data = reading ? returned : 4'd0;
+  wire high_capture = x[1:0] == 2'd2 && (tail || (lead && x[4:0] == 5'd30));
   reg [3:0] pixel;
+  reg [31:0] delayed;
   always @(posedge clk) begin
-    if (!rst_n) pixel <= 4'd0;
-    else if (x == 10'd799 || (x < 10'd636 && x[1:0] == 2'b11))
-      pixel <= flash_cs_n ? 4'd0 : {uio_in[5:4], uio_in[2:1]};
+    if (!rst_n || commit) pixel <= 4'd0;
+    else if (scan && high_capture) pixel <= ram_data;
+    else if (video && (x == 10'd799 || (x < 10'd636 && x[1:0] == 2'b11)))
+      pixel <= flash_cs_n ? 4'd0 : returned;
+
+    // X+4k: emit the saved high and append the low. X+32+4k: emit
+    // the OLD head then shift, independent of CE# and the next header.
+    if (!rst_n || commit) delayed <= 32'd0;
+    else if (scan && active && x[1:0] == 2'd0)
+      delayed <= {delayed[27:0], x[5] ? 4'd0 : ram_data};
   end
 
   // One decoder, shared by the two digits. Bits 6..0 are g..a.
@@ -279,19 +342,23 @@ module smolgpu_display (
   wire cyan = active && source == HEX && (bars || upper || lower);
   wire [2:0] hex_bgr = {cyan, cyan, 1'b0};
   // RGBI r,g,b,i: intensity supplies all three low bits. Hex bypasses RGBI.
-  wire [2:0] bgr_hi = active && video ? {pixel[1], pixel[2], pixel[3]} : hex_bgr;
-  wire [2:0] bgr_lo = active && video ? {3{pixel[0]}} : hex_bgr;
+  wire [3:0] color = scan && x[5] ? delayed[31:28] : pixel;
+  wire image = active && (video || scan);
+  wire [2:0] bgr_hi = image ? {color[1], color[2], color[3]} : hex_bgr;
+  wire [2:0] bgr_lo = image ? {3{color[0]}} : hex_bgr;
 
   always @(posedge clk) begin
     // Launch both Tiny VGA color planes and sync from the same coordinates.
     if (!rst_n) vga <= VGA_BLACK;
-    else vga <= {hsync_n, bgr_lo, vsync_n, bgr_hi};
+    // Hold the launched RAM color for four clocks as the next high arrives.
+    else if (!scan || !active || x[1:0] == 2'd0)
+      vga <= {hsync_n, bgr_lo, vsync_n, bgr_hi};
   end
 
-  // Release even with clk stopped. RAM A stays deselected (invalid front).
+  // Release even with clk stopped.
   assign uo_out  = ena ? vga : VGA_BLACK;
-  assign uio_out = ena ? {!writing, 1'b1, dq[3:2], sck, dq[1:0], flash_cs_n} : 8'hC1;
-  assign uio_oe  = ena ? {2'b11, {2{writing}}, 1'b1, writing, dq0_oe, 1'b1} : 8'h00;
+  assign uio_out = ena ? {ram_b_n, ram_a_n, dq[3:2], sck, dq[1:0], flash_cs_n} : 8'hC1;
+  assign uio_oe  = ena ? {2'b11, {2{quad_oe}}, 1'b1, quad_oe, dq0_oe, 1'b1} : 8'h00;
 
   wire _unused = &{uio_in[7:6], uio_in[3], uio_in[0], 1'b0};
 

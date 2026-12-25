@@ -153,6 +153,50 @@ Local evidence under `.tapeloop/runs/`, starting at `5ff94e1`:
 - `20261224T143836Z-harden`: 1,423 cells, 62.463% utilisation. OpenROAD
   raised the placement target from 0.6000 to 0.6300 for this increment.
 
+## Front scanout and PRESENT (V5–V7, issue #9)
+
+`test_front.py` drives the top pins on a continuous raster. `random.Random(0x0B09)`
+seeds two independent RAMs and the B pixels, with directed first and last
+color ramps. A uses the complementary codes so a stale pixel cannot match.
+The controller waveforms are expectations only. The resolved RAM models
+respond to the actual selects, SCK and decoded addresses. Reproduce with the
+commands below. Local outputs are in `sim_build/{rtl,gl}/`:
+
+- `test_prime_and_present` → `prime.csv`. Empty, half and queued work stay
+  black without reads. RTL also rejects 9,599 retirements, a 9,601st attempt
+  and PRESENT at x=675 or 676 of the final write. Both runs accept x=677
+  after exactly 9,600 retirements and ignore early payload and coincident EXIT.
+  These B uploads stress one write per line, not normal software holds.
+- `test_front_scanout` → `front_b_fill.csv`, `front.csv` and `front-NN.ppm`
+  (one observed pixel per 4×4 block). A free commit-edge `91` waits one
+  refresh; holding it does not repeat the swap. B stays visible for 26
+  refreshes, including A's implicit origin fill (52T/1009T). PRESENT at
+  x=15, y=240 during a B read freezes A. A is then visible for three
+  refreshes, including an abandoned one-byte replacement of B. Both page
+  shadows include padding. No memory copy or clear is expected at swap.
+- The two CSVs from `test_front_scanout` and all 29 images matched byte for
+  byte between RTL and gates. Each refresh checked **4,800** front-only
+  `0B` reads (28 clocks each), every resolved 2T sample and every VGA pixel.
+  Chip `80` is B, `40` is A. First select x=770, first high x=798, output
+  x=0. A diagnostic inverts the first group's returns at 1T and restores
+  them for 2T. The last `003BC8`…`003BCF` read ends at 606; its buffered
+  tail persists through 639. The pin tests do not inject an internally busy
+  commit or establish external timing margins.
+
+Evidence under `.tapeloop/runs/` from base `b2a6127`:
+
+- `20261225T053458Z-test`, `20261225T055710Z-test`: first failed on idle
+  instead of B select, then on black instead of index 1 at (4,0), respectively
+  (`reports/tb.vcd`).
+- `20261225T055947Z-test` (15/15 RTL, seed 1798178388), `20261225T073232Z-gl-test`
+  (13/13 gates, seed 1798183953), Icarus 13.0.
+- `tt_synth` (`20261225T072812Z-synth`): 1,438 cells, 20,057.436 µm²
+  estimated cell area, up 307 cells and 3,799.3914 µm² from #8. This is not
+  placed utilisation. `20261225T072850Z-harden` reports 1,807 cells and
+  77.141% utilisation; OpenROAD raised the placement target from 0.6000 to
+  0.7800 and disabled the non-default rule on `clknet_0_clk` for congestion.
+  These results cover this increment, not the complete Target A design.
+
 ## Offline RGBI tools (V8, issue #5)
 
 Use Python 3.9+ and FFmpeg with `scale=...:reset_sar=1` on `PATH` for media.
