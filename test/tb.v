@@ -74,6 +74,7 @@ module tb ();
   // Python supplies independently drawn 20x15 cell pictures. Check the pins
   // here at each falling edge to avoid 100M+ Python callbacks per sweep.
   reg check_hex = 0;
+  reg checking_write = 0;  // DisplayBus checks every pin in this window.
   reg [299:0] picture;
   integer hex_clocks, px, py;
   reg [7:0] expected;
@@ -93,7 +94,8 @@ module tb ();
       if (px < 640 && py < 480 && picture[20*(py/32) + px/32])
         expected = 8'hEE;
       hex_clocks = hex_clocks + 1;
-      if (first_error == 0 && {uo_out, uio_out, uio_oe} !== {expected, 8'hC1, 8'hC9}) begin
+      if (first_error == 0 && (uo_out !== expected ||
+          (!checking_write && {uio_out, uio_oe} !== {8'hC1, 8'hC9}))) begin
         first_error = hex_clocks;  // one-based, zero means no mismatch
         failed_pins = {uo_out, uio_out, uio_oe};
         failed_expected = expected;

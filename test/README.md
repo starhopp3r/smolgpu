@@ -103,6 +103,56 @@ seed above is independent of cocotb's per-run seed in `reports/results.xml`:
   cocotb seed `1798030703`. The accelerated wrap and isolated CPU link
   instances are RTL-only. Reproduce with the commands below.
 
+## Back writes and full fills (V5–V7, issue #8)
+
+`test_writes.py` uses the top pins throughout, with prepared QPI RAMs and
+an invalid front A. The falling-edge checker in `tb.v` checks VGA and idle
+bus pins between transactions. During each expected write it keeps checking
+VGA while `DisplayBus` decodes the resolved bus and the test compares every
+pixel period against `Controller.waveform`. The controller never drives.
+No front reads, flash traffic, PRESENT or visible swap in these trials.
+
+Reproduce with the RTL and gate commands below. The runs produced identical
+`sim_build/{rtl,gl}/back_service.csv` and `sim_build/{rtl,gl}/full_fill.csv`
+for each test across the two models. Times restart per trial at the first
+active origin after the BEGIN hold. `qualified_T` is inferred from pin timing
+(E+5); `retired_T` counts through the observed CE# release. Chip `80` is the
+RAM B select mask. The decoded writes were all `38`, 10 clocks, OE `FF` from
+x=652, final fall at 674 and CE# high with OE `C9` at 676.
+
+- `test_back_service`: trials 1–3 wrote `1B` twice each. Qualification at
+  x=651/652/653 gave 25/824/823T to retirement. Trial 4 exercised all 525
+  consecutive opportunities. This stress stream and the abort/fault probes
+  deliberately change levels earlier than software should. BEGIN, EXIT and
+  a busy high tag cancelled at 651/652 but left the original write intact
+  at 653. A new high tag faulted at 675/676 but worked at 677. Sampled reset
+  at 652/656/664/673/675 did not count as retirement.
+- `test_full_fill`: independent initial pages and RGBI data from
+  `random.Random(0x3808)`. Holds of 52T/1009T for `An`/`Bn` at 39,682 ps/T
+  swept all 800 latencies (25…824T, 12 times each). Exactly 9,600 writes,
+  80 bytes per 128-byte row × 120 rows, ending at `003BCF`. Both the idle
+  sentinel and the 9,601st attempt left the bus idle. RAM A and all RAM B
+  padding matched their original values.
+
+**Conditional budget** ([F4.4](../docs/research.md#f4-4)): with <1T transition
+spread and ≤7T from settled pins to qualification, 824+7 = 831T, or 32.9762 µs
+at 25.2 MHz. A 40 µs settled hold requires ≥20.775 MHz for this path alone;
+at the all-symbol dwell floor of 21.00035 MHz it costs 39.5708 µs. Allow
+additional uncertainty separately, including the fastest host's pin timing.
+These are bounds under the model, not measured clock or electrical margins.
+
+Local evidence under `.tapeloop/runs/`, starting at `5ff94e1`:
+
+- `20261224T133709Z-test` and `20261224T133805Z-test`: both tests first
+  observed idle instead of RAM B selection at x=652 (`reports/tb.vcd`).
+- `20261224T134555Z-test` (RTL 13/13) and `20261224T144051Z-gl-test`
+  (gates 11/11): Icarus 13.0, cocotb 2.1.0, seeds 1798119956 and 1798123251.
+- `tt_synth` before/after (`20261224T133417Z-synth`, `20261224T143811Z-synth`):
+  857 → 1,131 cells, 12,099.9312 → 16,258.0446 µm² estimated cell area
+  (+274 cells, +4,158.1134 µm²). Not a placed utilisation measurement.
+- `20261224T143836Z-harden`: 1,423 cells, 62.463% utilisation. OpenROAD
+  raised the placement target from 0.6000 to 0.6300 for this increment.
+
 ## Offline RGBI tools (V8, issue #5)
 
 Use Python 3.9+ and FFmpeg with `scale=...:reset_sar=1` on `PATH` for media.

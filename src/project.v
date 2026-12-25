@@ -77,8 +77,8 @@ module smolgpu_display (
     end
   end
 
-  // Until uploads and swaps exist, both pages are always invalid. The only
-  // graphics state encodes front A / back B; EXIT discards that assignment.
+  // Until PRESENT, the front is invalid A (black, no reads). A full fill
+  // targets only B. EXIT discards the session at commit.
   localparam [1:0] HEX = 2'd0, EMPTY_FRONT_A = 2'd1, VIDEO = 2'd2;
   localparam [1:0] FREE = 2'd0, BEGIN_REQ = 2'd1, EXIT_REQ = 2'd2;
   wire commit = x == 10'd0 && y == 10'd480;
@@ -143,6 +143,67 @@ module smolgpu_display (
     end
   end
 
+  // Full fills: own one byte from its high tag through CE# release. The
+  // registered select (writing) distinguishes an active write from a queue
+  // entry. No other chip can be the back until swaps are supported.
+  localparam [1:0] NEED_HIGH = 2'd0, NEED_LOW = 2'd1, QUEUED = 2'd2, LOCKED = 2'd3;
+  reg [1:0] fill;
+  reg [7:0] staged;
+  reg [13:0] cursor;  // {row, byte column}, both seven bits
+  reg writing;
+  wire token = source == EMPTY_FRONT_A && pending == FREE && qualified_event;
+  wire issue_write = x == 10'd652 && fill == QUEUED && !token;
+  wire retire_write = x == 10'd676 && writing;
+  wire select_back = issue_write || (writing && !retire_write);
+
+  always @(posedge clk) begin
+    if (!rst_n || (commit && pending != FREE)) begin
+      cursor <= 14'd0;
+      staged <= 8'd0;
+      fill   <= NEED_HIGH;
+    end else begin
+      if (token) begin
+        if (fill == NEED_HIGH && event_byte[7:4] == 4'hA && cursor[13:7] != 7'd120) begin
+          staged[7:4] <= event_byte[3:0];
+          fill <= NEED_LOW;
+        end else if (fill == NEED_LOW && event_byte[7:4] == 4'hB) begin
+          staged[3:0] <= event_byte[3:0];
+          fill <= QUEUED;
+        end else begin
+          // Any change while busy cancels unissued work, even at x652.
+          // BEGIN/EXIT above recover at commit; faults stay locked until then.
+          fill <= LOCKED;
+        end
+      end else if (retire_write && fill == QUEUED) begin
+        fill <= NEED_HIGH;
+      end
+      // A fault or abort cannot truncate a launched write. Retire even on
+      // a coincident token, but keep the lock. Skip each row's 48-byte tail.
+      if (retire_write) begin
+        if (cursor[6:0] == 7'd79) cursor <= {cursor[13:7] + 7'd1, 7'd0};
+        else cursor[6:0] <= cursor[6:0] + 7'd1;
+      end
+    end
+  end
+
+  // QPI 38, 24-bit address, one byte. Set up at select, then change on
+  // falls only. Pair each even x with the following rise; keep the low
+  // nibble through the final low interval at x674..675.
+  reg [3:0] write_dq;
+  always @* begin
+    case ({x[9:1], 1'b0})
+      10'd652, 10'd654: write_dq = 4'h3;
+      10'd656:          write_dq = 4'h8;
+      10'd662:          write_dq = {2'd0, cursor[13:12]};
+      10'd664:          write_dq = cursor[11:8];
+      10'd666:          write_dq = cursor[7:4];
+      10'd668:          write_dq = cursor[3:0];
+      10'd670:          write_dq = staged[7:4];
+      10'd672, 10'd674: write_dq = staged[3:0];
+      default:          write_dq = 4'd0;  // x658,660: address bits 23..16
+    endcase
+  end
+
   // The header is stable until x wraps; serialize it without a shift register.
   wire select_flash = video && ((x >= 10'd708 && next_y < 10'd480) ||
                                 (x < 10'd638 && y < 10'd480));
@@ -156,12 +217,17 @@ module smolgpu_display (
   // two pixel periods per half-cycle from 796 across wrap to the fall at 636.
   wire fast = x >= 10'd717 && x < 10'd796;
   wire slow = x >= 10'd796 || x < 10'd636;
-  reg flash_cs_n, sck, dq0, dq0_oe;
+  wire flash_sck = select_flash && ((fast && x[0]) || (slow && x[1]));
+  wire write_sck = select_back && x >= 10'd655 && x <= 10'd673 && x[0];
+  wire serial_bit = serial && x >= 10'd716 && header[bit_index];
+  reg flash_cs_n, sck, dq0_oe;
+  reg [3:0] dq;
   always @(posedge clk) begin
     flash_cs_n <= !rst_n || !select_flash;
-    sck        <= rst_n && select_flash && ((fast && x[0]) || (slow && x[1]));
-    dq0_oe     <= rst_n && serial;
-    dq0        <= rst_n && serial && x >= 10'd716 && header[bit_index];
+    writing    <= rst_n && select_back;
+    sck        <= rst_n && (flash_sck || write_sck);
+    dq0_oe     <= rst_n && (serial || select_back);
+    dq         <= !rst_n ? 4'd0 : select_back ? write_dq : {3'd0, serial_bit};
   end
 
   // Sample at prior x799, then 3:4:635. The latch feeds the VGA register
@@ -222,10 +288,10 @@ module smolgpu_display (
     else vga <= {hsync_n, bgr_lo, vsync_n, bgr_hi};
   end
 
-  // Release even with clk stopped. Both RAM selects remain inactive.
+  // Release even with clk stopped. RAM A stays deselected (invalid front).
   assign uo_out  = ena ? vga : VGA_BLACK;
-  assign uio_out = ena ? {2'b11, 2'b00, sck, 1'b0, dq0, flash_cs_n} : 8'hC1;
-  assign uio_oe  = ena ? {4'b1100, 2'b10, dq0_oe, 1'b1} : 8'h00;
+  assign uio_out = ena ? {!writing, 1'b1, dq[3:2], sck, dq[1:0], flash_cs_n} : 8'hC1;
+  assign uio_oe  = ena ? {2'b11, {2{writing}}, 1'b1, writing, dq0_oe, 1'b1} : 8'h00;
 
   wire _unused = &{uio_in[7:6], uio_in[3], uio_in[0], 1'b0};
 
