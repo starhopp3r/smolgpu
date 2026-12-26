@@ -197,6 +197,27 @@ Evidence under `.tapeloop/runs/` from base `b2a6127`:
   0.7800 and disabled the non-default rule on `clknet_0_clk` for congestion.
   These results cover this increment, not the complete Target A design.
 
+## Area regression before PATCH (V4–V7)
+
+`test_mode_handoff` in `test_playback.py` runs on the top pins at RTL and
+at gates. Without resetting between modes, start at flash slot 768, BEGIN,
+then hold each high tag across a refresh commit. Check `DE` and `12` at
+addresses 0 and 1 on RAM B, including the write waveform across HS. EXIT
+must suppress a coincident `82` through later commits. A fresh `2A` at a
+free commit must wait one refresh; then a new `82` selects slot 512. This
+is a boundary stress test, not a host dwell measurement. `handoff.csv` and
+`handoff-0000.ppm` cover the first movie refresh; the test also checks the
+first line of the returning bank. The existing full fills, two-page scanout,
+wrap and fault probes remain separate.
+
+For a local area comparison, use `bec0e90` as the #9 baseline. Preserve
+the 1×1 floorplan, 60% configured placement density, 20 ns constraint and
+hold margins. Compare `tt_synth` cell area, not only cell count. After a
+full RTL run, compare the harden's GPL-0019 utilisation **and** the final
+`design__instance__utilization__stdcell` in `runs/wokwi/final/metrics.csv`.
+The latter includes clock and timing repairs; check `design__instance__count__hold_buffer`
+in particular since the bit-rotating delay has short flop-to-flop paths.
+
 ## Offline RGBI tools (V8, issue #5)
 
 Use Python 3.9+ and FFmpeg with `scale=...:reset_sar=1` on `PATH` for media.

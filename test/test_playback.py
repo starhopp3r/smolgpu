@@ -10,8 +10,8 @@ from cocotb.clock import Clock
 from cocotb.triggers import FallingEdge, Timer
 
 import rgbi
-from display_bus import DisplayBus
-from test import COMMIT, GATES, PERIOD_PS, REFRESH, check_picture, symbols
+from display_bus import CONTROL, IDLE, RAM_B, Controller, DisplayBus
+from test import COMMIT, GATES, PERIOD_PS, REFRESH, at_commit, change, check_picture, symbols
 from test_flash import PREFETCH, blank, enter_flash, reset_and_unlock, scan_line
 
 
@@ -151,6 +151,56 @@ async def test_playback_controls(dut):
         await reset_and_unlock(p.bus, 0x86)
         await p.show(512)
         dut._log.info('top pins, fixture seed %04X + slot: %s', SEED, p.seen)
+
+
+@cocotb.test()
+async def test_mode_handoff(dut):
+    """V4/V5/V7: nonzero slot -> stalled fill -> ignored video -> fresh bank."""
+    Clock(dut.clk, PERIOD_PS, unit='ps', impl='gpi').start(start_high=False)
+    with (FOLDER / 'handoff.csv').open('w', newline='') as log:
+        p = Playback(dut, log, (512, 768))
+        bus = p.bus
+        bus.a.mode = bus.b.mode = 'qpi'
+        await reset_and_unlock(bus, 0x83)
+        await p.show(768, 0x90, leaving=True)
+        await FallingEdge(dut.clk)
+        await Timer(1, unit='ns')
+        bus.source = 'graphics'
+        dut.check_hex.value = 1
+        try:
+            # Hold each high tag across an ordinary commit. Neither the byte
+            # nor the next address may be overwritten by a refresh snapshot.
+            start = 0
+            for address, value in enumerate((0xDE, 0x12)):
+                await check_picture(dut, None, change(1400, 0xA0 | (value >> 4)),
+                                    clocks=REFRESH - start)
+                await check_picture(dut, None, *symbols(0xB0 | (value & 15)), clocks=652)
+                payload = b'\x38' + address.to_bytes(3, 'big') + bytes([value])
+                levels, _, _ = Controller.waveform(RAM_B, payload, quad=True)
+                dut.checking_write.value = 1
+                for x, expected in enumerate([*levels, (IDLE, CONTROL)], 652):
+                    row = await bus.tick()
+                    assert (row.out, row.oe) == expected, (x, row)
+                    assert row.vga == (0x88 if x < 656 else 0x08), (x, row)
+                await FallingEdge(dut.clk)
+                await Timer(1, unit='ns')
+                dut.checking_write.value = 0
+                assert bus.retired[-1] == (RAM_B, address, value)
+                start = 677
+            assert len(bus.retired) == 2
+            # EXIT owns its commit, including the coincident bank request.
+            # The ignored 82 must not start reading even at a later commit.
+            await check_picture(dut, None, change(1400, 0), at_commit(-start, 0x82),
+                                clocks=REFRESH - start)
+            await check_picture(dut, 0)
+            await check_picture(dut, 0, at_commit(0, 0x2A))
+            await check_picture(dut, 0)
+            await check_picture(dut, 0x2A, *symbols(0x82), clocks=PREFETCH)
+        finally:
+            await Timer(1, unit='ps')  # also leave ReadOnly on a failed pin check
+            dut.checking_write.value = dut.check_hex.value = 0
+        bus.source = 'video'
+        await scan_line(bus, 0, p.golden[512][:160], slot=512)
 
 
 if not GATES:

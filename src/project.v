@@ -52,17 +52,18 @@ module smolgpu_display (
   wire vsync_n = !(y >= 10'd490 && y < 10'd492);
 
   wire qualified_event;
-  wire [7:0] event_byte;
+  wire [7:0] event_byte, last_level;
   smolgpu_cpu_link link (
     .clk(clk), .rst_n(rst_n), .cpu_level(ui_in),
-    .qualified_event(qualified_event), .event_byte(event_byte)
+    .qualified_event(qualified_event), .event_byte(event_byte), .last_level(last_level)
   );
 
   // Only the link's first real level and subsequent changes advance the key.
   // Both terminal profiles survive stalls and host-only resets.
   localparam [2:0] WAIT_00 = 3'd0, WAIT_25 = 3'd1, WAIT_5A = 3'd2,
                    WAIT_3C = 3'd3, RAW_LOCKED = 3'd4, EXTENDED = 3'd5;
-  reg [2:0] profile;
+  // Keep compact state codes instead of synthesising extra one-hot flops.
+  (* fsm_encoding = "none" *) reg [2:0] profile;
   always @(posedge clk) begin
     if (!rst_n) profile <= WAIT_00;
     else if (qualified_event) begin
@@ -80,27 +81,35 @@ module smolgpu_display (
   localparam [1:0] HEX = 2'd0, GRAPHICS = 2'd1, VIDEO = 2'd2;
   localparam [1:0] FREE = 2'd0, BEGIN_REQ = 2'd1, EXIT_REQ = 2'd2, PRESENT_REQ = 2'd3;
   wire commit = x == 10'd0 && y == 10'd480;
-  reg [1:0] source, pending;
-  reg [7:0] requested_level, visible_level;
+  (* fsm_encoding = "none" *) reg [1:0] source;
+  reg [1:0] pending;
+  // Outside graphics the link already remembers the requested level. After
+  // EXIT, keep showing 00 until a fresh change: last_level may be an ignored
+  // token, including one consumed on EXIT's commit edge.
+  reg suppress_request;
+  wire [7:0] requested_level = last_level;
+  // Committed digits/video control and the staged graphics byte never overlap.
+  reg [7:0] display_byte;
+  wire [7:0] visible_level = display_byte;
   wire video = source == VIDEO;
   wire graphics = source == GRAPHICS;
   wire want_video = profile == EXTENDED && requested_level[7:4] == 4'h8 &&
-                    pending == FREE && !graphics;
+                    pending == FREE && !graphics && !suppress_request;
   wire present;
   always @(posedge clk) begin
     if (!rst_n) begin
-      source          <= HEX;
-      pending         <= FREE;
-      requested_level <= 8'h00;
-      visible_level   <= 8'h00;
+      source           <= HEX;
+      pending          <= FREE;
+      suppress_request <= 1'b0;
     end else begin
       // Snapshot prior requests only. The link still consumes every change
       // while a boundary is pending, including on the commit edge itself.
       if (commit) begin
-        visible_level <= requested_level;
         if (pending == BEGIN_REQ) source <= GRAPHICS;
-        else if (pending == EXIT_REQ) source <= HEX;
-        else if (!graphics)
+        else if (pending == EXIT_REQ) begin
+          source <= HEX;
+          suppress_request <= 1'b1;
+        end else if (!graphics)
           source <= want_video ? VIDEO : HEX;
       end
       if (pending != FREE) begin
@@ -109,41 +118,27 @@ module smolgpu_display (
         if (profile == EXTENDED && event_byte == 8'h90)
           pending <= BEGIN_REQ;
         else if (!graphics)
-          requested_level <= event_byte;
+          suppress_request <= 1'b0;
         else if (present)
           pending <= PRESENT_REQ;
-        else if (event_byte == 8'h00) begin
+        else if (event_byte == 8'h00)
           pending <= EXIT_REQ;
-          requested_level <= 8'h00;
-        end
       end
     end
   end
 
-  // Compare against the last committed control, never intermediate levels.
-  // Pause holds the playback position only; scanout continues every refresh.
-  reg [9:0] slot;
-  reg [1:0] phase;
+  // Only a committed mode owns position: {row, byte column} in graphics,
+  // or {unused, slot, phase} in video. A pending BEGIN cannot disturb reads.
+  reg [13:0] position;
+  wire [13:0] cursor = position;
+  wire [9:0] slot = position[11:2];
   wire full_span = requested_level[3];
   wire paused = requested_level[2];
   wire [1:0] bank = requested_level[1:0];
-  // One shared counter: only full span carries into the bank bits.
-  wire [11:0] advanced = {slot, phase} + 12'd1;
   wire range_change = full_span != visible_level[3] ||
                       (!full_span && bank != visible_level[1:0]);
-  always @(posedge clk) begin
-    if (!rst_n || (commit && !want_video)) begin
-      slot  <= 10'd0;
-      phase <= 2'd0;
-    end else if (commit) begin
-      if (!video || range_change) begin
-        slot  <= full_span ? 10'd0 : {bank, 8'd0};
-        phase <= 2'd0;
-      end else if (!paused) begin
-        {slot, phase} <= full_span ? advanced : {bank, advanced[9:0]};
-      end
-    end
-  end
+  wire start_video = commit && want_video && (!video || range_change);
+  wire advance_video = commit && want_video && !paused;
 
   // Roles change only at commit. Index physical validity by chip (A=0, B=1)
   // so swapping does not destroy the previous front's history.
@@ -157,15 +152,34 @@ module smolgpu_display (
   // Own one byte from its high tag through CE# release. QUEUED includes
   // the entire active write, even the edge that retires the last byte.
   localparam [1:0] NEED_HIGH = 2'd0, NEED_LOW = 2'd1, QUEUED = 2'd2, LOCKED = 2'd3;
-  reg [1:0] fill;
-  reg [7:0] staged;
-  reg [13:0] cursor;  // {row, byte column}, both seven bits
+  (* fsm_encoding = "none" *) reg [1:0] fill;
+  wire [7:0] staged = display_byte;
   wire token = graphics && pending == FREE && qualified_event;
   wire full = cursor[13:7] == 7'd120;
   assign present = token && event_byte == 8'h91 && fill == NEED_HIGH && full && !writing;
   wire issue_write = x == 10'd652 && fill == QUEUED && !token;
   wire retire_write = x == 10'd676 && writing;
   wire select_back = issue_write || (writing && !retire_write);
+
+  // Both modes use the same two seven-bit incrementers. A write carries at
+  // column 79 (skip padding); video carries at 127, but a bank never rolls
+  // into its neighbour. A free graphics commit leaves even a partial fill alone.
+  wire end_row = retire_write && cursor[6:0] == 7'd79;
+  wire [6:0] upper_next = position[13:7] + 7'd1;
+  always @(posedge clk) begin
+    if (!rst_n || (commit && !want_video && (!graphics || pending != FREE)))
+      position <= 14'd0;
+    else if (start_video)
+      position <= {2'd0, full_span ? 2'd0 : bank, 10'd0};
+    else begin
+      if (end_row) position[6:0] <= 7'd0;
+      else if (retire_write || advance_video) position[6:0] <= position[6:0] + 7'd1;
+      if (end_row || (advance_video && &position[6:0])) begin
+        position[9:7] <= upper_next[2:0];
+        if (end_row || full_span) position[13:10] <= upper_next[6:3];
+      end
+    end
+  end
 
   always @(posedge clk) begin
     if (!rst_n || (commit && (pending == EXIT_REQ || (pending == BEGIN_REQ && !graphics)))) begin
@@ -182,16 +196,16 @@ module smolgpu_display (
 
   always @(posedge clk) begin
     if (!rst_n || (commit && pending != FREE)) begin
-      cursor <= 14'd0;  // also the implicit full fill after a swap
-      staged <= 8'd0;
-      fill   <= rst_n && pending == PRESENT_REQ && !bus_idle ? LOCKED : NEED_HIGH;
+      display_byte <= 8'd0;  // EXIT also commits literal 00
+      fill <= rst_n && pending == PRESENT_REQ && !bus_idle ? LOCKED : NEED_HIGH;
     end else begin
+      if (commit && !graphics && !suppress_request) display_byte <= requested_level;
       if (token && !present) begin
         if (fill == NEED_HIGH && event_byte[7:4] == 4'hA && !full) begin
-          staged[7:4] <= event_byte[3:0];
+          display_byte[7:4] <= event_byte[3:0];
           fill <= NEED_LOW;
         end else if (fill == NEED_LOW && event_byte[7:4] == 4'hB) begin
-          staged[3:0] <= event_byte[3:0];
+          display_byte[3:0] <= event_byte[3:0];
           fill <= QUEUED;
         end else begin
           // Any change while busy cancels unissued work, even at x652.
@@ -201,12 +215,6 @@ module smolgpu_display (
       end else if (retire_write && fill == QUEUED) begin
         fill <= NEED_HIGH;
       end
-      // A fault or abort cannot truncate a launched write. Retire even on
-      // a coincident token, but keep the lock. Skip each row's 48-byte tail.
-      if (retire_write) begin
-        if (cursor[6:0] == 7'd79) cursor <= {cursor[13:7] + 7'd1, 7'd0};
-        else cursor[6:0] <= cursor[6:0] + 7'd1;
-      end
     end
   end
 
@@ -215,16 +223,17 @@ module smolgpu_display (
   // nibble through the final low interval at x674..675.
   reg [3:0] write_dq;
   always @* begin
-    case ({x[9:1], 1'b0})
-      10'd652, 10'd654: write_dq = 4'h3;
-      10'd656:          write_dq = 4'h8;
-      10'd662:          write_dq = {2'd0, cursor[13:12]};
-      10'd664:          write_dq = cursor[11:8];
-      10'd666:          write_dq = cursor[7:4];
-      10'd668:          write_dq = cursor[3:0];
-      10'd670:          write_dq = staged[7:4];
-      10'd672, 10'd674: write_dq = staged[3:0];
-      default:          write_dq = 4'd0;  // x658,660: address bits 23..16
+    // select_back confines these phases to x=652..675 (pairs 6..15,0,1).
+    case (x[4:1])
+      4'd6, 4'd7: write_dq = 4'h3;
+      4'd8:       write_dq = 4'h8;
+      4'd11:      write_dq = {2'd0, cursor[13:12]};
+      4'd12:      write_dq = cursor[11:8];
+      4'd13:      write_dq = cursor[7:4];
+      4'd14:      write_dq = cursor[3:0];
+      4'd15:      write_dq = staged[7:4];
+      4'd0, 4'd1: write_dq = staged[3:0];
+      default:    write_dq = 4'd0;  // x658,660: address bits 23..16
     endcase
   end
 
@@ -233,7 +242,7 @@ module smolgpu_display (
   wire preline = x >= 10'd770;
   wire lead = preline ? next_y < 10'd480 :
               active && x < 10'd576 && x[5] && x[4:0] >= 5'd2;
-  wire tail = active && x < 10'd606 && !x[5] && x[4:0] < 5'd30;
+  wire tail = active && !x[5] && x[4:0] < 5'd30;  // last tail x=576..605
   wire select_front = scan && (lead || tail);
   wire read_header = scan && lead && x[4:0] < 5'd20;
   wire read_sck = select_front && x[0] && (lead ? x[4:0] >= 5'd5 : x[4:0] < 5'd28);
@@ -255,10 +264,9 @@ module smolgpu_display (
   wire select_flash = video && ((x >= 10'd708 && next_y < 10'd480) ||
                                 (x < 10'd638 && y < 10'd480));
   wire serial = select_flash && x >= 10'd708 && x < 10'd780;
-  wire [31:0] header = {8'h6B, slot, next_y[8:2], 7'd0};
-  // Pairs 716/717 through 778/779 send bits 31..0. The initial bit is 0.
-  localparam [9:0] LAST_BIT_X = 10'd778;
-  wire [4:0] bit_index = LAST_BIT_X[5:1] - x[5:1];
+  // Start at phase 6 (x716): opcode, slot and row occupy phases 6..30.
+  // Seven zero address bits wrap through 31,0..5, also zero at x708..715.
+  wire [31:0] serial_phases = {6'd0, 8'h6B, slot, next_y[8:2], 1'b0};
 
   // SCK is only an output. Fast through the last dummy rise at 795, then
   // two pixel periods per half-cycle from 796 across wrap to the fall at 636.
@@ -266,7 +274,7 @@ module smolgpu_display (
   wire slow = x >= 10'd796 || x < 10'd636;
   wire flash_sck = select_flash && ((fast && x[0]) || (slow && x[1]));
   wire write_sck = select_back && x >= 10'd655 && x <= 10'd673 && x[0];
-  wire serial_bit = serial && x >= 10'd716 && header[bit_index];
+  wire serial_bit = serial && serial_phases[~x[5:1]];
   reg dq0_oe, quad_oe;
   reg [3:0] dq;
   always @(posedge clk) begin
@@ -295,11 +303,15 @@ module smolgpu_display (
     else if (video && (x == 10'd799 || (x < 10'd636 && x[1:0] == 2'b11)))
       pixel <= flash_cs_n ? 4'd0 : returned;
 
-    // X+4k: emit the saved high and append the low. X+32+4k: emit
-    // the OLD head then shift, independent of CE# and the next header.
-    if (!rst_n || commit) delayed <= 32'd0;
-    else if (scan && active && x[1:0] == 2'd0)
-      delayed <= {delayed[27:0], x[5] ? 4'd0 : ram_data};
+    // Rotate one bit every pixel instead of enabling 32 flops every 4T.
+    // At X+4k append a low nibble; at X+32+4k read it BEFORE this edge's
+    // rotation, after 31 shifts: bits 3..0 have reached 2,1,0,31. All eight
+    // slots are refilled before use, so no clear on reset, swap or CE#.
+    delayed[31:4] <= delayed[30:3];
+    if (x[1:0] == 2'd0)
+      delayed[3:0] <= scan && active && !x[5] ? ram_data : 4'd0;
+    else
+      delayed[3:0] <= {delayed[2:0], delayed[31]};
   end
 
   // One decoder, shared by the two digits. Bits 6..0 are g..a.
@@ -342,7 +354,7 @@ module smolgpu_display (
   wire cyan = active && source == HEX && (bars || upper || lower);
   wire [2:0] hex_bgr = {cyan, cyan, 1'b0};
   // RGBI r,g,b,i: intensity supplies all three low bits. Hex bypasses RGBI.
-  wire [3:0] color = scan && x[5] ? delayed[31:28] : pixel;
+  wire [3:0] color = scan && x[5] ? {delayed[2:0], delayed[31]} : pixel;
   wire image = active && (video || scan);
   wire [2:0] bgr_hi = image ? {color[1], color[2], color[3]} : hex_bgr;
   wire [2:0] bgr_lo = image ? {3{color[0]}} : hex_bgr;
@@ -371,7 +383,8 @@ module smolgpu_cpu_link (
     input  wire       rst_n,
     input  wire [7:0] cpu_level,
     output wire       qualified_event,
-    output wire [7:0] event_byte
+    output wire [7:0] event_byte,
+    output reg  [7:0] last_level  // previous accepted byte until the event edge
 );
   // Only the second flop uses the first flop's output. Flush both samples
   // at reset with validity bits, not a special value on the data path.
@@ -401,7 +414,6 @@ module smolgpu_cpu_link (
   // Preserve the last accepted byte across glitches. A real initial 00
   // must emit an event even though the reset picture is already 00.
   reg have_level;
-  reg [7:0] last_level;
   assign event_byte = cpu_sync;
   assign qualified_event = rst_n && count == 2'd3 && same &&
                            (!have_level || cpu_sync != last_level);
