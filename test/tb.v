@@ -25,8 +25,8 @@ module tb ();
   wire [7:0] uio_out = asic_out;
   wire [7:0] uio_oe = asic_oe;
 `else
-  // Only the wrap test selects this second DUT. It uses the same CPU link,
-  // display logic and resolved bus; only raster positions come from the bench.
+  // The playback-wrap and PATCH-limit diagnostics select this second DUT.
+  // Same link, display and resolved bus; only raster positions come from the bench.
   reg accelerated = 0;
   reg [18:0] wrap_pos;
   wire [9:0] wrap_y = wrap_pos / 800;
