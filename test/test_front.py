@@ -28,8 +28,8 @@ def fixture(w):
     return bytes(pixels)
 
 
-async def upload_b(w, pixels, count=9600, present_x=None):
-    """Stress one opportunity per line; #8 separately sweeps paced writes."""
+async def upload_b(w, pixels, count=9600, present_x=None, *, spacing=800):
+    """Stress one opportunity per line by default; use 1061T for paced fills."""
     page = rgbi.pack_ram(pixels, bytes(w.bus.b.image[i] for i in range(rgbi.PAGE_BYTES)))
     payload = rgbi.ram_payload(page)[:count]
     before = len(w.bus.retired)
@@ -39,13 +39,13 @@ async def upload_b(w, pixels, count=9600, present_x=None):
             w.dut.bulk_hex.value = int(i == 1)
         row, col = divmod(i, 80)
         interrupt = (present_x, 0x91) if i == count - 1 and present_x else None
-        await w.write(row * 128 + col, value, 800 * i + 620, interrupt=interrupt)
+        await w.write(row * 128 + col, value, spacing * i + 620, interrupt=interrupt)
     assert len(w.bus.retired) - before == count
     assert w.bus.a.image == a
     if count == 9600:
         assert w.bus.retired[-1] == (RAM_B, 0x003BCF, payload[-1])
         assert w.bus.b.image == dict(enumerate(page))
-    return w.pos // REFRESH * REFRESH + COMMIT  # final write on line 148 or 149
+    return w.pos // REFRESH * REFRESH + COMMIT
 
 
 @cocotb.test()
@@ -101,7 +101,7 @@ def queue_pair(events, writes, qualified, chip, address, value):
     writes[issue] = (chip, address, value)
 
 
-async def scan_refresh(bus, refresh, pixels, events, writes, log):
+async def scan_refresh(bus, refresh, pixels, events, writes, log, *, trace='front', probe=False):
     """Prior (770,524) through (769,524), no raster jumps or pin gaps."""
     chip = bus.front
     dut = bus.dut
@@ -155,7 +155,7 @@ async def scan_refresh(bus, refresh, pixels, events, writes, log):
                     log.writerow((refresh, y, group, f'{frame.chip:02X}', f'{frame.opcode:02X}',
                                   f'{frame.address:06X}', frame.clocks, x))
                     reads += 1
-                if refresh == y == 0 and 26 <= t < 58:
+                if probe and y == 0 and 26 <= t < 58:
                     # Diagnostic only: invert each nibble at 1T, restore for
                     # the 2T capture. The next fall launches a different code.
                     await FallingEdge(dut.clk)
@@ -164,10 +164,10 @@ async def scan_refresh(bus, refresh, pixels, events, writes, log):
                 assert bus.retired[-1] == write
                 assert bus.frames[-1] == Frame(back, 0x38, address, 10)
 
-    assert reads == 4800 and image == pixels and set(image) == set(range(16))
+    assert reads == 4800 and image == pixels
     assert len(bus.frames) - start == reads + len(bus.retired) - retired
     assert frame.address == 0x003BC8 and frame.address + 7 == 0x003BCF
-    (FOLDER / f'front-{refresh:02d}.ppm').write_bytes(rgbi.preview(image))
+    (FOLDER / f'{trace}-{refresh:02d}.ppm').write_bytes(rgbi.preview(image))
 
 
 @cocotb.test()
@@ -181,6 +181,7 @@ async def test_front_scanout(dut):
         bus = w.bus
         b = fixture(w)
         a = bytes(code ^ 15 for code in b)  # every stale or mixed pixel differs
+        assert set(a) == set(b) == set(range(16))
         page_a = rgbi.pack_ram(a, bytes(bus.a.image[i] for i in range(rgbi.PAGE_BYTES)))
         try:
             dut.bulk_hex.value = 1
@@ -207,7 +208,7 @@ async def test_front_scanout(dut):
                            last_b * REFRESH + COMMIT - 5: 0})
             edges = cocotb.start_soon(check_edges(dut))
             for refresh in range(last_b + 1):
-                await scan_refresh(bus, refresh, b, events, writes, log)
+                await scan_refresh(bus, refresh, b, events, writes, log, probe=refresh == 0)
                 if refresh == 0:
                     edges.cancel()
                     await FallingEdge(dut.clk)

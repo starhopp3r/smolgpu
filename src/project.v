@@ -149,22 +149,45 @@ module smolgpu_display (
   wire writing = front_b ? !ram_a_n : !ram_b_n;
   wire scan = graphics && page_valid[front_b];
 
-  // Own one byte from its high tag through CE# release. QUEUED includes
-  // the entire active write, even the edge that retires the last byte.
-  localparam [1:0] NEED_HIGH = 2'd0, NEED_LOW = 2'd1, QUEUED = 2'd2, LOCKED = 2'd3;
-  (* fsm_encoding = "none" *) reg [1:0] fill;
+  // QUEUED owns the staged byte and cursor through CE# release. After a
+  // seek NEED_HIGH requires data; only retirement opens a run for reseek.
+  localparam [3:0] NEED_HIGH = 4'd0, NEED_LOW = 4'd1, QUEUED = 4'd2, LOCKED = 4'd3,
+                   NEED_C = 4'd4, NEED_D = 4'd5, NEED_E = 4'd6, NEED_F = 4'd7,
+                   RUN = 4'd8, ROW_DONE = 4'd9;
+  (* fsm_encoding = "none" *) reg [3:0] fill;
+  reg patch;
   wire [7:0] staged = display_byte;
   wire token = graphics && pending == FREE && qualified_event;
   wire full = cursor[13:7] == 7'd120;
-  assign present = token && event_byte == 8'h91 && fill == NEED_HIGH && full && !writing;
+  wire run_complete = fill == RUN || fill == ROW_DONE;
+  assign present = token && event_byte == 8'h91 && !writing &&
+                   ((fill == NEED_HIGH && full) || run_complete);
+
+  // C/E reuse A's high-nibble latch only between writes. Validate all eight
+  // bits on D/F before loading either seven-bit half of the idle cursor.
+  wire [7:0] field = {staged[7:4], event_byte[3:0]};
+  reg [3:0] parsed;
+  always @* begin
+    parsed = LOCKED;
+    case (event_byte[7:4])
+      4'h9: if (event_byte[3:0] == 4'h2 && fill == NEED_HIGH && &page_valid) parsed = NEED_C;
+      4'hC: if (fill == NEED_C || run_complete) parsed = NEED_D;
+      4'hD: if (fill == NEED_D && field < 8'd120) parsed = NEED_E;
+      4'hE: if (fill == NEED_E) parsed = NEED_F;
+      4'hF: if (fill == NEED_F && field < 8'd80) parsed = NEED_HIGH;
+      4'hA: if ((fill == NEED_HIGH && !full) || fill == RUN) parsed = NEED_LOW;
+      4'hB: if (fill == NEED_LOW) parsed = QUEUED;
+      default: parsed = LOCKED;
+    endcase
+  end
   wire issue_write = x == 10'd652 && fill == QUEUED && !token;
   wire retire_write = x == 10'd676 && writing;
   wire select_back = issue_write || (writing && !retire_write);
 
-  // Both modes use the same two seven-bit incrementers. A write carries at
-  // column 79 (skip padding); video carries at 127, but a bank never rolls
-  // into its neighbour. A free graphics commit leaves even a partial fill alone.
-  wire end_row = retire_write && cursor[6:0] == 7'd79;
+  // Full fills carry at 79; PATCH holds there until another seek. Video
+  // carries at 127, but a bank never rolls into its neighbour.
+  wire last_column = cursor[6:0] == 7'd79;
+  wire end_row = retire_write && last_column && !patch;
   wire [6:0] upper_next = position[13:7] + 7'd1;
   always @(posedge clk) begin
     if (!rst_n || (commit && !want_video && (!graphics || pending != FREE)))
@@ -172,9 +195,12 @@ module smolgpu_display (
     else if (start_video)
       position <= {2'd0, full_span ? 2'd0 : bank, 10'd0};
     else begin
-      if (end_row) position[6:0] <= 7'd0;
-      else if (retire_write || advance_video) position[6:0] <= position[6:0] + 7'd1;
-      if (end_row || (advance_video && &position[6:0])) begin
+      if (token && parsed == NEED_HIGH) position[6:0] <= field[6:0];  // F
+      else if (end_row) position[6:0] <= 7'd0;
+      else if ((retire_write && !last_column) || advance_video)
+        position[6:0] <= position[6:0] + 7'd1;
+      if (token && parsed == NEED_E) position[13:7] <= field[6:0];  // D
+      else if (end_row || (advance_video && &position[6:0])) begin
         position[9:7] <= upper_next[2:0];
         if (end_row || full_span) position[13:10] <= upper_next[6:3];
       end
@@ -189,7 +215,8 @@ module smolgpu_display (
       page_valid[!front_b] <= bus_idle;
       if (bus_idle) front_b <= !front_b;
     end else if (token && !present) begin
-      // Full replacement or fault: only the hidden page loses validity.
+      // Only a clean swap can leave both valid. The first token (including
+      // PATCH) consumes that eligibility until the next successful swap.
       page_valid[!front_b] <= 1'b0;
     end
   end
@@ -197,23 +224,20 @@ module smolgpu_display (
   always @(posedge clk) begin
     if (!rst_n || (commit && pending != FREE)) begin
       display_byte <= 8'd0;  // EXIT also commits literal 00
+      patch <= 1'b0;
       fill <= rst_n && pending == PRESENT_REQ && !bus_idle ? LOCKED : NEED_HIGH;
     end else begin
       if (commit && !graphics && !suppress_request) display_byte <= requested_level;
       if (token && !present) begin
-        if (fill == NEED_HIGH && event_byte[7:4] == 4'hA && !full) begin
+        // Busy changes cancel unissued work, never modify an active transfer.
+        // BEGIN/EXIT recover at commit; other faults remain locked.
+        fill <= parsed;
+        if (parsed == NEED_C) patch <= 1'b1;
+        if (parsed == NEED_D || parsed == NEED_F || parsed == NEED_LOW)
           display_byte[7:4] <= event_byte[3:0];
-          fill <= NEED_LOW;
-        end else if (fill == NEED_LOW && event_byte[7:4] == 4'hB) begin
-          display_byte[3:0] <= event_byte[3:0];
-          fill <= QUEUED;
-        end else begin
-          // Any change while busy cancels unissued work, even at x652.
-          // BEGIN/EXIT above recover at commit; faults stay locked until then.
-          fill <= LOCKED;
-        end
+        if (parsed == QUEUED) display_byte[3:0] <= event_byte[3:0];
       end else if (retire_write && fill == QUEUED) begin
-        fill <= NEED_HIGH;
+        fill <= patch ? (last_column ? ROW_DONE : RUN) : NEED_HIGH;
       end
     end
   end

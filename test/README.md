@@ -218,6 +218,52 @@ full RTL run, compare the harden's GPL-0019 utilisation **and** the final
 The latter includes clock and timing repairs; check `design__instance__count__hold_buffer`
 in particular since the bit-rotating delay has short flop-to-flop paths.
 
+## PATCH and page history (V6–V8, issue #10)
+
+`test_patch.py` starts `test_patch_vectors` and `test_page_history` separately
+from reset on the top pins. The QPI models start with independent bytes from
+`random.Random(0x9210)`. Each test primes black B then black A (9,600 retired
+writes each), ending with A visible. Holds are 52T for ordinary tags, 1009T
+for `Bn` and at least 504010T for the graphics boundaries at 39,682 ps/T.
+The front is scanned continuously while the back changes. No partner reads:
+C/E use the high-nibble latch only before a write or after retirement. D/F
+check the full field before changing the idle cursor. Neither seek tags nor
+payload can change a queued or in-flight byte.
+
+- `vectors`: literal [spec streams](../docs/spec.md#verification-plan) retired
+  B `001693=F0`, A `003BCF=12`, B `001693=00`. Each single byte sufficed for
+  PRESENT. The white pixel at (35,45) did not change its partner or neighbor;
+  the last two codes on A remained stored through B's erase.
+- `history`: the [ADR 0002](../docs/adr/0002-split-pairs.md) 16×16 moves
+  at x=0,16,32,48 retired 128,128,256,256 bytes. Each expected picture was
+  drawn on black, not by replaying the erases. A fifth update on B used 516
+  bytes: write and erase columns 78–79, then two overlapping 32-wide objects
+  in reverse row order (colors from seed `0x9211`). Last retirement wins.
+- `test_patch_limits` is RTL-only. Like `test_playback_wrap`, it jumps the
+  **display DUT's raster inputs**, not its state. It uses 8T changes, actual
+  x652…676 writes and a first-burst check after commit. It rejects PATCH with
+  zero or one valid page, row 120/128, column 80/128, reordered fields, empty
+  runs, overrun, a trailing seek and nested PATCH. Recovery uses BEGIN and
+  a complete replacement. This is not a host timing or full raster test.
+
+Reproduce with the commands below. For each of `vectors` and `history`, see
+`sim_build/{rtl,gl}/` for `*-prime-b.csv`, `*-writes.csv` (from the first
+B origin, including A's fill), `*-reads.csv`, `*-pages.csv` (both complete
+15,360-byte comparisons including padding, with digests) and `*-NN.ppm`
+(VGA pins, one sample per verified 4×4 block). All eight CSVs and 66 images
+matched byte for byte between RTL and gates. Local evidence under
+`.tapeloop/runs/`, base `a0e2b51`:
+
+- `20261226T102243Z-test`, `20261226T103540Z-test`: before PATCH, idle pins
+  instead of B selection at refresh 25, y=475, x=652 (`reports/tb.vcd`).
+- `20261226T112633Z-test` (19/19, seed 1798284393) and
+  `20261226T140756Z-gl-test` (16/16, seed 1798294077), Icarus 13.0.
+- `tt_synth` before/after (`20261226T101948Z-synth`, `20261226T133253Z-synth`):
+  1,028 → 1,149 cells, 14,910.021 → 16,437.2166 µm² estimated cell area
+  (+121 cells, +1,527.1956 µm²), 145 → 148 flops. Not placed utilisation.
+- `20261226T140534Z-harden`: 1,495 cells, 64.475% global-placement utilisation.
+  OpenROAD adjusted its target from 0.6000 to 0.6500 for this run.
+
 ## Offline RGBI tools (V8, issue #5)
 
 Use Python 3.9+ and FFmpeg with `scale=...:reset_sar=1` on `PATH` for media.
