@@ -264,6 +264,66 @@ matched byte for byte between RTL and gates. Local evidence under
 - `20261226T140534Z-harden`: 1,495 cells, 64.475% global-placement utilisation.
   OpenROAD adjusted its target from 0.6000 to 0.6500 for this run.
 
+## Fault lock and recovery (V3, V5–V7, issue #11)
+
+**Continuous top pins, RTL and gates.** `test_exit_recovery` in `test_patch.py`
+first checks that an unknown startup profile cannot be repaired by replaying
+just the key. Model the host's reset level at the pins; this isn't a CPU
+co-simulation. After unlocking, deliberately change to `00` or `01` during
+pending BEGIN, drain, then drive `01 → 00 → 90` (ADR 0001). The four holds
+are 839744, 64, 519872 and at least 740000 clocks. Prime B and A from seed
+`0x9210`, present the white dot on B, then retire `12` on A at `003BCE`
+before changing a high tag without its low partner. Require three flips,
+19,202 decoded writes and no fourth flip: compare two further complete
+refreshes of B. `recovery-00-*` and `recovery-01-*` in `sim_build/{rtl,gl}/`
+use the same CSVs, page comparisons and pin-derived PPMs as #10. The existing
+`test_back_service`, `test_prime_and_present`, `test_graphics_entry_exit`,
+`test_flash_scanout`, `test_playback_controls` and `test_mode_handoff` cover
+the complementary continuous-raster cases, including video ↔ graphics via
+BEGIN and EXIT. The 9,599/9,601 and negative final-byte timing runs are RTL only.
+
+**Accelerated RTL.** `fault_bus.py` uses the second display DUT in `tb.v`.
+It jumps *raster inputs* while idle and uses deliberately early 8T symbols,
+not host pacing. It never deposits page validity or parser state. Every
+replacement sends all 9,600 bytes through the link. Check the resolved write
+waveform, CE# retirement, the first read burst after each probed commit and
+both complete page shadows including padding. In `sim_build/rtl/` the CSVs
+retain decoded bytes, page digests, rejected trial counts and flips inferred
+from read selects. Counts describe checked outcomes, not internal flags.
+
+| Test | CSV | Seed | Coverage |
+|---|---|---|---|
+| `test_patch_limits` | `patch-limits.csv` | `9210` | Unprimed, range, order, overrun, trailing seek and nested PATCH |
+| `test_fault_lock` | `fault-lock.csv` | `FA11` | Interrupted fields, changed high, low alone, held repeats, stalls and BEGIN replacement |
+| `test_event_priorities` | `priorities.csv` | `0652` | Separate x651/652/653 and x675/676/677 trials; free and pending requests at commit −1/0/+1 |
+| `test_bus_interruptions` | `interruptions.csv` | `0B38` | Reset and stopped-clock deselection by RAM phase; floating DQ, wrong page returned, then correct DQ |
+| `test_internal_faults` | `injection.csv` | `0B6B` | Diagnostic injection **only**: busy commit, RAM and flash misses |
+
+Only the last test forces internal conditions: low `bus_idle` at PRESENT
+commit, low `reading` while real RAM returns arrive, then low `select_flash`
+for a scheduled line. Require no busy flip or retry, black on internal misses
+and correct scanout on the next line. A missing device instead leaves active
+RGB unconstrained; the pin checks still require sync, blanking, bus outputs,
+addresses and directions. None of these tests establish electrical margins.
+
+The RTL on `3f1c083` already implements the lock and priority rules. Local
+negative controls (reverted, **not RTL failures**) retained `reports/tb.vcd`
+under `.tapeloop/runs/<run>/`:
+
+- `20261228T095745Z-test`, `20261228T101729Z-test`: omit a duplicate high or
+  shift cancellation one edge late; the checker caught selection at x652.
+- `20261228T105224Z-test`: omit neutral `01` after an ignored `00`; graphics
+  stayed black at the first lit pixel of the expected hex `00`.
+- `20261228T110452Z-test`: omit the model's x673 mutation or allow an idle
+  commit during injection; the page shadow or front select disagreed.
+- `20261229T005855Z-test`: remove `92` from the isolated unprimed `92 A6 B7`
+  trial; a write appeared. A deliberate assertion with the clock stopped
+  also returned through cleanup without hanging.
+
+`20261228T102143Z-test` recorded a harness error, not a negative control:
+the hex-only reset bypassed the ownership monitor. The recovery test now
+samples reset with `DisplayBus.tick()` before any write.
+
 ## Offline RGBI tools (V8, issue #5)
 
 Use Python 3.9+ and FFmpeg with `scale=...:reset_sar=1` on `PATH` for media.

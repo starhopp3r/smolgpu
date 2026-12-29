@@ -173,7 +173,7 @@ async def test_flash_scanout(dut):
     # Literal 2A is visible throughout the next active raster, with no reads.
     await FallingEdge(dut.clk)
     await enter_flash(bus, 0x2A)
-    for stop in (717, 789, 802):  # high SCK in header, dummy, quad return
+    for stop in (717, 753, 789, 802):  # high SCK in opcode, address, dummy, return
         for deselect in (False, True):
             for _ in range(708, stop + 1):
                 row = await bus.tick()

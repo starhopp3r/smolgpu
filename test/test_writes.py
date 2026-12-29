@@ -32,14 +32,15 @@ class Writer:
                            'line_y', 'chip', 'opcode', 'address', 'data', 'clocks'))
         self.trial = 0
         self.delays = []
-        Clock(dut.clk, PERIOD_PS, unit='ps', impl='gpi').start(start_high=False)
+        self.clock = Clock(dut.clk, PERIOD_PS, unit='ps', impl='gpi')
+        self.clock.start(start_high=False)
 
-    async def begin(self):
+    async def reset(self, initial=0):
         dut = self.dut
         dut.check_hex.value = 0
         dut.ena.value = 1
         dut.rst_n.value = 0
-        dut.ui_in.value = 0
+        dut.ui_in.value = initial
         for _ in range(3):
             row = await self.bus.tick()
             assert (row.vga, row.out, row.oe) == (0x88, IDLE, CONTROL)
@@ -47,8 +48,18 @@ class Writer:
         dut.rst_n.value = 1
         await Timer(1, unit='ns')
         dut.check_hex.value = 1
+
+    async def begin(self):
+        dut = self.dut
+        await self.reset()
         await check_picture(dut, 0, *symbols(*KEY, 0x90))
         await check_picture(dut, None)  # black, idle; BEGIN held >20 ms
+        self.mark_origin()
+
+    def mark_origin(self):
+        # Recovery may take more refreshes than an ordinary BEGIN.
+        self.origin = int(self.dut.hex_clocks.value)
+        assert self.origin % REFRESH == 0
         self.pos = 0
         self.trial += 1
 
@@ -102,7 +113,7 @@ class Writer:
         assert frame == Frame(RAM_B, 0x38, address, 10)
         assert bus.retired[-1] == (RAM_B, address, value)
         # Measure CE# release against the independent testbench pixel count.
-        retired = int(dut.hex_clocks.value) - 2 * REFRESH - 1
+        retired = int(dut.hex_clocks.value) - self.origin - 1
         assert retired == self.pos - 1
         delay = retired - qualified
         self.delays.append(delay)
